@@ -1,0 +1,28 @@
+# game assets / runtimes — never commit
+/isaac-game/
+/runtime/
+/isaac-abplus/
+*.dat
+*.abps
+
+# vendor checkouts
+/vendor/
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# runs / logs / checkpoints
+/runs/
+*.log
+*.ckpt
+*.pt
+*.pth
+
+# OS
+.DS_Store
