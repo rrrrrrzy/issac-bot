@@ -10,8 +10,8 @@
 
 ## 当前状态
 
-- 已完成：方案设计（[PLAN.md](PLAN.md)）、游戏获取与环境准备说明（[docs/env-setup.md](docs/env-setup.md)）。
-- 下一步：M0 环境验证（无头 Linux 服务器上跑通 AIsaac 0.2.0 冒烟测试并测吞吐）→ M1 仲裁层契约。
+- 已完成：方案设计（[PLAN.md](PLAN.md)）、环境准备与无头离线 Steam 运维脚本（[docs/env-setup.md](docs/env-setup.md)）、**M0 环境验证**（AIsaac 0.2.0 离线自检 + 真机 `smoke.py` + 吞吐/延迟基准，8 进程并行 12,187 logic frames/s ≈ 406× 实时）。
+- 下一步：**M1 仲裁层契约**（`src/arbiter/` 状态机、干预协议、事件日志与清房→走门闭环 demo）。
 
 ## 已定决策
 
