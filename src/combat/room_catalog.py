@@ -18,6 +18,7 @@ from isaac_bridge.abplus import EMPTY_LUA, ROOM_LUA
 from isaac_bridge.abplus_geometry import walk_grid
 from isaac_bridge.batch_gym import _Slot
 from isaac_bridge.disk_state import DiskState, Tape
+from isaac_bridge.env import BridgeError
 from isaac_bridge.runtime import launch
 
 # Moveable TNT (type 292) alone does not constitute a combat enemy
@@ -317,6 +318,7 @@ class GotoRoomSlot(_Slot):
         super().__init__(index, port, task, horizon, profile, db)
         self._goto_loads = 0
         self._root_initialized = False
+        self._last_goto_spec: dict[str, Any] | None = None
 
     def _load_goto_room(self, spec: Mapping[str, Any]) -> DiskState:
         e = self.env
@@ -397,7 +399,7 @@ class GotoRoomSlot(_Slot):
                 if not obs_raw["room"]["clear"]:
                     break
 
-        clone = root.fork(lean=True, alarm=900, reseed=base_seed or 1)
+        clone = root.fork(lean=True, alarm=3600, reseed=base_seed or 1)
         return DiskState(clone, Tape(base_seed or 1, 0, base_seed or 1))
 
     def reset(self, *, seed=None, options=None):
@@ -405,14 +407,33 @@ class GotoRoomSlot(_Slot):
         if "starts" in request:
             request = request["starts"][self.index]
         if "goto" not in request:
-            return super().reset(seed=seed, options=options)
+            try:
+                return super().reset(seed=seed, options=options)
+            except BridgeError:
+                if not request.get("reuse") or self._last_goto_spec is None:
+                    raise
+                # Self-heal expired/crashed parked anchor by reloading the room cleanly
+                e = self.env
+                if self.anchor is not None:
+                    try:
+                        self.anchor.close()
+                    except Exception:
+                        pass
+                    self.anchor = None
+                e.close()
+                game = self._load_goto_room(self._last_goto_spec)
+                self.anchor = game
+                obs, info = e._begin(self.anchor.fork())
+                self.start_hurt = float(e.game.obs.damage_taken)
+                return obs, info
 
         e = self.env
         if e.instance is None:
             e.instance = launch(f"vec{self.port}_{self.index}", self.port + self.index)
         request = dict(request)
         park = bool(request.pop("park", False))
-        goto_spec = request.pop("goto")
+        goto_spec = dict(request.pop("goto"))
+        self._last_goto_spec = goto_spec
 
         if self.anchor is not None:
             self.anchor.close()

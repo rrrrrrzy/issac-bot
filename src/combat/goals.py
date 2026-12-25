@@ -230,7 +230,7 @@ class GoalRewardConfig:
     hold_max_steps: int = 40
     clear_horizon: int = 240
     large_clear_horizon: int = 300
-    boss_clear_horizon: int = 420
+    boss_clear_horizon: int = 720
 
     # Arrival & hold tolerances (pixels)
     cell_arrival_px: float = 20.0
@@ -249,6 +249,9 @@ class GoalRewardConfig:
     goal_timeout_penalty: float = 0.50
     clear_timeout_penalty: float = 0.80
     boss_clear_bonus: float = 1.50
+    boss_damage_shaping_scale: float = 2.50
+    boss_stall_grace_steps: int = 30
+    boss_stall_step_penalty: float = 0.008
     large_clear_bonus: float = 0.50
     escape_penalty: float = 0.60
 
@@ -259,7 +262,7 @@ class GoalRewardConfig:
     speedrun_boss_step_penalty: float = 0.005
     speedrun_fast_clear_bonus: float = 0.80
     speedrun_fast_ref_steps: int = 120
-    speedrun_boss_fast_ref_steps: int = 320
+    speedrun_boss_fast_ref_steps: int = 560
     # Steady: light step penalty + moderate hurt penalty + zero-damage clear bonus
     steady_clear_step_penalty: float = 0.002
     steady_extra_hurt_penalty: float = 0.30
@@ -307,6 +310,9 @@ class GoalEpisodeTracker:
         self.planned_switch_step: int | None = None
         self.prev_hp: float = 0.0
         self.ep_hurt: float = 0.0
+        self.boss_hp_init: float = 0.0
+        self.boss_hp_min: float = 0.0
+        self.steps_since_boss_dmg: int = 0
         self._goal_id_counter: int = 0
 
     @staticmethod
@@ -357,6 +363,10 @@ class GoalEpisodeTracker:
         self.segment_hurt = 0.0
         self.hold_in_zone_steps = 0
         self.planned_switch_step = None
+        init_bhp = snapshot.boss_hp_sum
+        self.boss_hp_init = init_bhp if init_bhp > 0.0 else 0.0
+        self.boss_hp_min = self.boss_hp_init
+        self.steps_since_boss_dmg = 0
 
         style = (
             forced_style
@@ -565,6 +575,22 @@ class GoalEpisodeTracker:
             else:
                 reward -= c.steady_clear_step_penalty
 
+            # Monotonic public boss_hp progress shaping (burrow/heal-safe) + anti-stall nudge
+            if is_boss_cat and c.boss_damage_shaping_scale > 0.0:
+                cur_bhp = next_snap.boss_hp_sum
+                if self.boss_hp_init <= 0.0 and cur_bhp > 0.0:
+                    self.boss_hp_init = cur_bhp
+                    self.boss_hp_min = cur_bhp
+                if cur_bhp > 0.0 and self.boss_hp_init > 0.0 and cur_bhp < self.boss_hp_min - 1e-5:
+                    delta_frac = (self.boss_hp_min - cur_bhp) / self.boss_hp_init
+                    self.boss_hp_min = cur_bhp
+                    reward += c.boss_damage_shaping_scale * delta_frac
+                    self.steps_since_boss_dmg = 0
+                elif not (next_snap.room_clear and len(next_snap.active_enemies) == 0):
+                    self.steps_since_boss_dmg += 1
+                    if self.steps_since_boss_dmg > c.boss_stall_grace_steps:
+                        reward -= c.boss_stall_step_penalty
+
             if room_changed:
                 reward -= c.escape_penalty
                 return GoalStepResult(
@@ -584,6 +610,9 @@ class GoalEpisodeTracker:
 
             if next_snap.room_clear and len(next_snap.active_enemies) == 0:
                 if is_boss_cat:
+                    if self.boss_hp_init > 0.0 and self.boss_hp_min > 0.0 and c.boss_damage_shaping_scale > 0.0:
+                        reward += c.boss_damage_shaping_scale * (self.boss_hp_min / self.boss_hp_init)
+                        self.boss_hp_min = 0.0
                     reward += c.boss_clear_bonus
                 elif self.room_category == "normal_large":
                     reward += c.large_clear_bonus

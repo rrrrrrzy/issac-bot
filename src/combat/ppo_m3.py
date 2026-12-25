@@ -105,7 +105,7 @@ class M3PPOConfig:
     num_envs: int = 16
     rollout_steps: int = 128
     chunk_len: int = 16
-    horizon: int = 420
+    horizon: int = 720
     total_env_steps: int = 1_200_000
     rotate_every_updates: int = 2
     port: int = 28620
@@ -546,13 +546,17 @@ def train_m3_ppo(
 
     global_steps = 0
     start_update = 0
+    best_score = -1e9
     if resume_from is not None:
         ckpt = torch.load(Path(resume_from), map_location=device, weights_only=False)
         policy.load_state_dict(ckpt["policy_state_dict"])
         optimizer.load_state_dict(ckpt["optimizer_state_dict"])
         global_steps = int(ckpt.get("global_steps", 0))
         start_update = int(ckpt.get("update_idx", 0))
-        print(f"[m3_ppo] Resumed from {resume_from} at step {global_steps}", flush=True)
+        prev_best = ckpt.get("metrics", {}).get("composite_score")
+        if prev_best is not None:
+            best_score = float(prev_best)
+        print(f"[m3_ppo] Resumed from {resume_from} at step {global_steps} (best_score={best_score:.4f})", flush=True)
     elif init_from is not None:
         src_ckpt = load_warmstart_weights(policy, init_from, device)
         print(
@@ -654,7 +658,6 @@ def train_m3_ppo(
         return rmask
 
     progress_path = out_dir / "progress.jsonl"
-    best_score = -1e9
     t_wall0 = time.perf_counter()
 
     with IsaacBatch(

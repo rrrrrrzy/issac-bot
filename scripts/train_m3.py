@@ -19,7 +19,7 @@ def main() -> None:
     parser.add_argument("--num-envs", type=int, default=16)
     parser.add_argument("--rollout-steps", type=int, default=128)
     parser.add_argument("--chunk-len", type=int, default=16)
-    parser.add_argument("--horizon", type=int, default=420)
+    parser.add_argument("--horizon", type=int, default=720)
     parser.add_argument("--total-steps", type=int, default=1_200_000)
     parser.add_argument("--rotate-every-updates", type=int, default=2)
     parser.add_argument(

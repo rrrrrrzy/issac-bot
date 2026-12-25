@@ -360,3 +360,79 @@ def test_boss_hp_curriculum_schedule_and_boss_goal_tuning():
     r_win = t_bwin.step(s_boss, s_boss_clear, 1.0, False, False, {"events": 1}, rng, episode_horizon=cfg.boss_clear_horizon)
     assert r_win.episode_done and r_win.goal_outcome == "success"
     assert r_win.reward >= 1.0 + cfg.boss_clear_bonus + cfg.steady_no_hit_clear_bonus - 0.01
+
+
+def test_boss_hp_monotonic_damage_shaping_burrow_and_heal_safe():
+    def _boss_snap(bhp: float, *, clear: bool = False) -> RoomSnapshot:
+        base = _make_snapshot(px_cell=(5, 4), room_clear=clear)
+        if clear or bhp <= 0.0:
+            enemies = ()
+        else:
+            enemies = (
+                EntityInfo(
+                    entity_type=20,
+                    variant=0,
+                    subtype=0,
+                    x=420.0,
+                    y=180.0,
+                    vx=0.0,
+                    vy=0.0,
+                    size=25.0,
+                    collision_damage=1.0,
+                    kind=0,
+                    npc_flags=1 | 2 | 4 | 8,
+                    boss_hp=bhp,
+                ),
+            )
+        return RoomSnapshot(
+            dead=False,
+            player=base.player,
+            room_id=base.room_id,
+            room_clear=clear,
+            grid_w=base.grid_w,
+            grid_h=base.grid_h,
+            walkable=base.walkable,
+            doors=base.doors,
+            enemies=enemies,
+            projectiles=(),
+            pickups=(),
+            minimap=(),
+        )
+
+    rng = np.random.default_rng(77)
+    cfg = GoalRewardConfig(
+        boss_damage_shaping_scale=2.5,
+        boss_stall_grace_steps=2,
+        boss_stall_step_penalty=0.01,
+        p_mid_segment_switch=0.0,
+    )
+    assert cfg.boss_clear_horizon == 720
+    s100 = _boss_snap(1.0)
+    s80 = _boss_snap(0.8)
+    s_burrow = _boss_snap(0.0, clear=False)
+    s90_heal = _boss_snap(0.9)
+    s_done = _boss_snap(0.0, clear=True)
+
+    tr = GoalEpisodeTracker(cfg)
+    tr.reset(s100, rng, forced_kind=GoalKind.CLEAR, forced_style=CombatStyle.STEADY, room_category="boss")
+
+    # 20% Boss HP drop -> +0.50 shaping
+    r_dmg = tr.step(s100, s80, 0.0, False, False, {"events": 0}, rng, episode_horizon=720)
+    assert abs(r_dmg.reward - (0.50 - cfg.steady_clear_step_penalty)) < 1e-4
+
+    # Burrow frame (boss_hp=0, not clear) must NOT grant completion shaping
+    r_burrow = tr.step(s80, s_burrow, 0.0, False, False, {"events": 0}, rng, episode_horizon=720)
+    assert r_burrow.reward <= 0.0
+
+    # Heal back to 90% then back to 80% must NOT farm extra reward (monotonic watermark stays at 0.8)
+    r_heal = tr.step(s_burrow, s90_heal, 0.0, False, False, {"events": 0}, rng, episode_horizon=720)
+    r_re80 = tr.step(s90_heal, s80, 0.0, False, False, {"events": 0}, rng, episode_horizon=720)
+    assert r_heal.reward <= 0.0
+    # 3rd non-damage step exceeds boss_stall_grace_steps=2 -> applies stall penalty
+    assert r_re80.reward < -cfg.steady_clear_step_penalty - 0.005
+
+    # Killing boss awards remaining 80% shaping (+2.0) + boss_clear_bonus (+1.5) + no_hit (+0.7)
+    r_kill = tr.step(s80, s_done, 1.0, False, False, {"events": 1}, rng, episode_horizon=720)
+    assert r_kill.episode_done and r_kill.goal_outcome == "success"
+    expected_min = 1.0 + 2.0 + cfg.boss_clear_bonus + cfg.steady_no_hit_clear_bonus - 0.02
+    assert r_kill.reward >= expected_min

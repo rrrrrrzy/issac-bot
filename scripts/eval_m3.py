@@ -69,8 +69,8 @@ def main() -> None:
     for tag, subset, hor in [
         ("clear_normal_1x1", norm_1x1, 240),
         ("clear_normal_large", norm_large, 300),
-        ("clear_boss", bosses, 420),
-        ("clear_miniboss", minibosses, 420),
+        ("clear_boss", bosses, 720),
+        ("clear_miniboss", minibosses, 540),
     ]:
         report[tag] = {}
         for st in (CombatStyle.STEADY, CombatStyle.SPEEDRUN):
