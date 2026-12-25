@@ -1,0 +1,317 @@
+"""Offline unit tests for M3 goal engine (clear/goto_cell/hold), RoomCatalog, sensitivity, and M3 PPO."""
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from arbiter.obs import DoorInfo, EntityInfo, PlayerState, RoomSnapshot, cell_center
+from arbiter.protocol import CombatStyle, GoalIntent, GoalKind
+from combat.eval_m3 import evaluate_enemy_type_sensitivity
+from combat.goals import (
+    GoalEpisodeTracker,
+    GoalRewardConfig,
+    bfs_distance_map,
+    compute_nav_label,
+    geodesic_distance_px,
+)
+from combat.obs_encoder import (
+    CANVAS_CHANNELS,
+    CANVAS_H,
+    CANVAS_W,
+    ENTITY_NUM_DIM,
+    GOAL_DIM,
+    MAX_ENTITIES,
+    PLAYER_DIM,
+    PREV_ACTION_DIM,
+    encode_goal,
+)
+from combat.policy import CombatPolicy, PolicyConfig
+from combat.ppo import PPOConfig, save_checkpoint
+from combat.ppo_m3 import M3PPOConfig, M3RolloutBuffer, load_warmstart_weights, ppo_update_m3
+from combat.room_catalog import RoomCatalog, RoomSpec
+
+
+def _make_snapshot(
+    *,
+    px_cell: tuple[int, int] = (3, 4),
+    room_id: tuple[int, ...] = (85,),
+    room_clear: bool = False,
+    open_doors: bool = False,
+    blocked_cells: list[tuple[int, int]] | None = None,
+    hearts: float = 6.0,
+) -> RoomSnapshot:
+    gw, gh = 15, 9
+    walkable = np.zeros((gh, gw), dtype=bool)
+    walkable[1 : gh - 1, 1 : gw - 1] = True
+    for bc, br in blocked_cells or []:
+        walkable[br, bc] = False
+
+    px, py = cell_center(*px_cell)
+    player = PlayerState(
+        x=px,
+        y=py,
+        vx=0.0,
+        vy=0.0,
+        col=px_cell[0],
+        row=px_cell[1],
+        hearts=hearts,
+        max_hearts=6.0,
+        soul=0.0,
+        coins=0,
+        bombs=1,
+        keys=0,
+        can_fly=False,
+        invulnerable=False,
+        controls_enabled=True,
+        dead=False,
+        stage=1,
+        room_type=1,
+        grid_w=gw,
+        grid_h=gh,
+    )
+    doors = (
+        DoorInfo(7, 0, *cell_center(7, 0), open=open_doors, locked=False, target_type=1, visited=False, clear=False, variant=0, state=0, direction="up"),
+        DoorInfo(14, 4, *cell_center(14, 4), open=open_doors, locked=False, target_type=1, visited=False, clear=False, variant=0, state=0, direction="right"),
+    )
+    enemies = (
+        ()
+        if room_clear
+        else (
+            EntityInfo(
+                entity_type=10,
+                variant=0,
+                subtype=0,
+                x=420.0,
+                y=180.0,
+                vx=0.0,
+                vy=0.0,
+                size=13.0,
+                collision_damage=1.0,
+                kind=0,
+                npc_flags=1 | 2 | 8,
+                boss_hp=0.0,
+            ),
+        )
+    )
+    return RoomSnapshot(
+        dead=False,
+        player=player,
+        room_id=room_id,
+        room_clear=room_clear,
+        grid_w=gw,
+        grid_h=gh,
+        walkable=walkable,
+        doors=doors,
+        enemies=enemies,
+        projectiles=(),
+        pickups=(),
+        minimap=(),
+    )
+
+
+def test_bfs_geodesic_routes_around_rock_wall():
+    wall = [(6, r) for r in range(1, 7)]
+    snap_start = _make_snapshot(px_cell=(4, 4), blocked_cells=wall, room_clear=True, open_doors=True)
+    target = (8, 4)
+    dmap = bfs_distance_map(snap_start, target, allow_target_wall=False)
+    assert np.isinf(dmap[4, 6])
+    assert dmap[4, 4] == 10.0
+    d_start = geodesic_distance_px(snap_start, dmap, target)
+    assert abs(d_start - 400.0) < 1e-3
+
+    snap_down = _make_snapshot(px_cell=(4, 5), blocked_cells=wall, room_clear=True, open_doors=True)
+    d_down = geodesic_distance_px(snap_down, dmap, target)
+    assert d_down < d_start - 30.0
+
+    nav = compute_nav_label(snap_start, GoalIntent(kind=GoalKind.GOTO_CELL, target=target))
+    assert 0 <= nav < 9
+    assert compute_nav_label(snap_start, GoalIntent(kind=GoalKind.CLEAR)) == -1
+
+
+def test_goal_tracker_goto_cell_shaping_and_arrival():
+    rng = np.random.default_rng(11)
+    cfg = GoalRewardConfig(p_continue_after_nonterminal=0.0, p_mid_segment_switch=0.0)
+    tracker = GoalEpisodeTracker(cfg)
+
+    s0 = _make_snapshot(px_cell=(3, 4), room_clear=False)
+    tracker.reset(s0, rng, forced_kind=GoalKind.GOTO_CELL)
+    assert tracker.logical_kind == GoalKind.GOTO_CELL
+
+    tracker.target_cell = (5, 4)
+    tracker.dist_map = bfs_distance_map(s0, (5, 4))
+    tracker.prev_geo_px = geodesic_distance_px(s0, tracker.dist_map, (5, 4))
+
+    s1 = _make_snapshot(px_cell=(4, 4), room_clear=False)
+    r1 = tracker.step(s0, s1, native_reward=-0.002, env_term=False, env_trunc=False, info={"events": 0}, rng=rng)
+    assert not r1.episode_done and r1.reward > 0.08
+
+    r_back = tracker.step(s1, s0, native_reward=-0.002, env_term=False, env_trunc=False, info={"events": 0}, rng=rng)
+    assert r_back.reward < -0.08
+    assert r1.reward + r_back.reward < 0.0
+
+    s2 = _make_snapshot(px_cell=(5, 4), room_clear=False)
+    r_arr = tracker.step(s0, s2, native_reward=-0.002, env_term=False, env_trunc=False, info={"events": 0}, rng=rng)
+    assert r_arr.episode_done and r_arr.goal_outcome == "success" and r_arr.completed_kind == "goto_cell"
+    assert r_arr.reward > cfg.goto_cell_bonus
+
+
+def test_goal_tracker_hold_and_mid_episode_switch_without_goto_door():
+    rng = np.random.default_rng(33)
+    cfg = GoalRewardConfig(
+        hold_min_steps=5,
+        hold_max_steps=5,
+        p_continue_after_nonterminal=0.0,
+        p_mid_segment_switch=0.0,
+    )
+    tracker = GoalEpisodeTracker(cfg)
+    s0 = _make_snapshot(px_cell=(5, 4), room_clear=False)
+    tracker.reset(s0, rng, forced_kind=GoalKind.HOLD)
+    assert tracker.logical_kind == GoalKind.HOLD
+    for _ in range(4):
+        r = tracker.step(s0, s0, native_reward=-0.002, env_term=False, env_trunc=False, info={"events": 0}, rng=rng)
+        assert not r.episode_done and r.reward > 0.0
+    r_last = tracker.step(s0, s0, native_reward=-0.002, env_term=False, env_trunc=False, info={"events": 0}, rng=rng)
+    assert r_last.episode_done and r_last.goal_outcome == "success" and r_last.completed_kind == "hold"
+
+    # Mid-episode switch during CLEAR never samples GOTO_DOOR
+    cfg_sw = GoalRewardConfig(p_mid_segment_switch=1.0, mid_switch_min_step=2, mid_switch_max_step=2)
+    t_sw = GoalEpisodeTracker(cfg_sw)
+    t_sw.reset(s0, rng, forced_kind=GoalKind.CLEAR)
+    t_sw.step(s0, s0, native_reward=-0.002, env_term=False, env_trunc=False, info={"events": 0}, rng=rng)
+    r_b = t_sw.step(s0, s0, native_reward=-0.002, env_term=False, env_trunc=False, info={"events": 0}, rng=rng)
+    assert r_b.switched and not r_b.episode_done
+    assert t_sw.logical_kind in (GoalKind.GOTO_CELL, GoalKind.HOLD)
+
+
+def test_room_catalog_roundtrip_and_weighted_sampling(tmp_path: Path):
+    specs = [
+        RoomSpec("normal_1", "normal_1x1", "goto d.1", 1, "n1", 15, 9, 2, (10,), "train"),
+        RoomSpec("normal_2", "normal_large", "goto d.2", 2, "n2", 28, 9, 4, (10, 12), "train"),
+        RoomSpec("boss_2011", "boss", "goto s.boss.2011", 2011, "Duke", 15, 9, 1, (67,), "train"),
+        RoomSpec("miniboss_2000", "miniboss", "goto s.miniboss.2000", 2000, "Wrath", 15, 9, 1, (48,), "eval"),
+    ]
+    cat = RoomCatalog(specs)
+    p = cat.save(tmp_path / "cat.json")
+    loaded = RoomCatalog.load(p)
+    assert len(loaded) == 4
+    assert len(loaded.filter_split("train")) == 3
+    assert len(loaded.filter_split("eval")) == 1
+
+    rng = np.random.default_rng(7)
+    train_cat = loaded.filter_split("train")
+    spec_boss, clr_boss = train_cat.sample_weighted(rng, {"boss": 1.0})
+    assert spec_boss.category == "boss" and clr_boss is False
+    spec_clr, clr_flag = train_cat.sample_weighted(rng, {"cleared_obstacle": 1.0})
+    assert spec_clr.category in ("normal_1x1", "normal_large") and clr_flag is True
+
+
+def test_m3_warmstart_ppo_update_and_enemy_variant_sensitivity(tmp_path: Path):
+    torch.manual_seed(99)
+    m2_policy = CombatPolicy(PolicyConfig(hidden_dim=64, entity_dim=32, use_gru=True, use_aux_nav=False))
+    m2_opt = torch.optim.Adam(m2_policy.parameters(), lr=1e-3)
+    m2_ckpt = save_checkpoint(
+        tmp_path / "m2_best.pt",
+        policy=m2_policy,
+        optimizer=m2_opt,
+        cfg=PPOConfig(hidden_dim=64, entity_dim=32, device="cpu"),
+        global_steps=1000,
+        update_idx=10,
+        metrics={"clear_rate": 0.8},
+    )
+
+    m3_policy = CombatPolicy(PolicyConfig(hidden_dim=64, entity_dim=32, use_gru=True, use_aux_nav=True))
+    load_warmstart_weights(m3_policy, m2_ckpt, torch.device("cpu"))
+    assert m3_policy.aux_nav_head is not None
+    torch.testing.assert_close(m3_policy.move_head.weight, m2_policy.move_head.weight)
+
+    m3_cfg = M3PPOConfig(
+        num_envs=2,
+        rollout_steps=8,
+        chunk_len=4,
+        hidden_dim=64,
+        entity_dim=32,
+        ppo_epochs=2,
+        minibatch_chunks=2,
+        aux_aim_coef=0.2,
+        aux_nav_coef=0.25,
+        device="cpu",
+    )
+    m3_opt = torch.optim.Adam(m3_policy.parameters(), lr=1e-3)
+    buf = M3RolloutBuffer(m3_cfg.rollout_steps, m3_cfg.num_envs, m3_cfg.hidden_dim)
+    rng = np.random.default_rng(99)
+    for step in range(m3_cfg.rollout_steps):
+        obs_b = {
+            "player": rng.standard_normal((2, PLAYER_DIM)).astype(np.float32),
+            "canvas": rng.standard_normal((2, CANVAS_CHANNELS, CANVAS_H, CANVAS_W)).astype(np.float32),
+            "entities": rng.standard_normal((2, MAX_ENTITIES, ENTITY_NUM_DIM)).astype(np.float32),
+            "entity_type": rng.integers(0, 16, size=(2, MAX_ENTITIES), dtype=np.int64),
+            "entity_variant": rng.integers(0, 8, size=(2, MAX_ENTITIES), dtype=np.int64),
+            "entity_kind": rng.integers(0, 8, size=(2, MAX_ENTITIES), dtype=np.int64),
+            "entity_anim": rng.integers(0, 32, size=(2, MAX_ENTITIES), dtype=np.int64),
+            "entity_mask": np.zeros((2, MAX_ENTITIES), dtype=bool),
+            "prev_action": np.zeros((2, PREV_ACTION_DIM), dtype=np.float32),
+            "goal": rng.standard_normal((2, GOAL_DIM)).astype(np.float32),
+            "aim_label": np.array([2, 0], dtype=np.int64),
+        }
+        obs_b["entity_mask"][:, :2] = True
+        buf.add(
+            obs_b,
+            nav_labels=np.array([3, -1], dtype=np.int64),
+            hidden_before=np.zeros((2, 64), dtype=np.float32),
+            episode_start=np.array([1.0 if step == 0 else 0.0, 1.0 if step == 0 else 0.0], dtype=np.float32),
+            move=np.array([3, 1], dtype=np.int64),
+            shoot=np.array([2, 0], dtype=np.int64),
+            logp=np.array([-3.2, -3.2], dtype=np.float32),
+            value=np.array([0.1, 0.2], dtype=np.float32),
+            reward=np.array([0.3, 0.1], dtype=np.float32),
+            step_done=np.array([0.0, 0.0], dtype=np.float32),
+        )
+    buf.compute_gae(last_values=np.array([0.1, 0.1], dtype=np.float32), gamma=0.99, gae_lambda=0.95)
+    stats = ppo_update_m3(m3_policy, m3_opt, buf, m3_cfg, torch.device("cpu"), ent_coef=0.01)
+    assert all(np.isfinite(v) for v in stats.values())
+    assert stats["aux_nav_loss"] > 0.0 and stats["aux_aim_loss"] > 0.0
+
+    # Counterfactual sensitivity probe must respond strictly (>0) to enemy variant/height changes
+    sens = evaluate_enemy_type_sensitivity(m3_policy, device="cpu")
+    assert sens["pair_total_variation"]["BoomFly_vs_RedBoomFly"]["move_tv"] > 0.0
+    assert sens["pair_total_variation"]["Monstro_ground_vs_Monstro_air"]["move_tv"] > 0.0
+
+
+def test_speedrun_vs_steady_clear_rewards_and_goal_encoding():
+    g_std = encode_goal(GoalIntent(kind=GoalKind.CLEAR, style=CombatStyle.STEADY), 100.0, 100.0)
+    g_spd = encode_goal(GoalIntent(kind=GoalKind.CLEAR, style=CombatStyle.SPEEDRUN), 100.0, 100.0)
+    assert g_std[2] == 0.0 and g_spd[2] == 1.0
+
+    rng = np.random.default_rng(5)
+    cfg = GoalRewardConfig(p_mid_segment_switch=0.0)
+    s_fight = _make_snapshot(px_cell=(5, 4), room_clear=False, hearts=6.0)
+    s_hurt = _make_snapshot(px_cell=(5, 4), room_clear=False, hearts=5.0)
+    s_clear = _make_snapshot(px_cell=(5, 4), room_clear=True, hearts=6.0)
+
+    # 1) Speedrun has larger per-step time penalty than Steady, and awards fast-clear bonus
+    t_spd = GoalEpisodeTracker(cfg)
+    t_spd.reset(s_fight, rng, forced_kind=GoalKind.CLEAR, forced_style=CombatStyle.SPEEDRUN)
+    t_std = GoalEpisodeTracker(cfg)
+    t_std.reset(s_fight, rng, forced_kind=GoalKind.CLEAR, forced_style=CombatStyle.STEADY)
+
+    r_spd_step = t_spd.step(s_fight, s_fight, -0.002, False, False, {"events": 0}, rng)
+    r_std_step = t_std.step(s_fight, s_fight, -0.002, False, False, {"events": 0}, rng)
+    assert r_spd_step.reward < r_std_step.reward - 0.005
+
+    # 2) Steady penalizes taking damage more heavily than Speedrun
+    r_spd_hurt = t_spd.step(s_fight, s_hurt, -0.752, False, False, {"events": 0}, rng)
+    r_std_hurt = t_std.step(s_fight, s_hurt, -0.752, False, False, {"events": 0}, rng)
+    assert r_std_hurt.reward < r_spd_hurt.reward - 0.50
+
+    # 3) Zero-hit clear awards steady_no_hit_clear_bonus; fast clear awards speedrun_fast_clear_bonus
+    t_std_nh = GoalEpisodeTracker(cfg)
+    t_std_nh.reset(s_fight, rng, forced_kind=GoalKind.CLEAR, forced_style=CombatStyle.STEADY)
+    r_nh = t_std_nh.step(s_fight, s_clear, 1.0, False, False, {"events": 1}, rng)
+    assert r_nh.episode_done and r_nh.goal_outcome == "success"
+    assert r_nh.reward > 1.0 + cfg.steady_no_hit_clear_bonus - 0.01
+
+    t_spd_fc = GoalEpisodeTracker(cfg)
+    t_spd_fc.reset(s_fight, rng, forced_kind=GoalKind.CLEAR, forced_style=CombatStyle.SPEEDRUN)
+    r_fc = t_spd_fc.step(s_fight, s_clear, 1.0, False, False, {"events": 1}, rng)
+    assert r_fc.episode_done and r_fc.goal_outcome == "success"
+    assert r_fc.reward > 1.0 + cfg.speedrun_fast_clear_bonus * 0.90

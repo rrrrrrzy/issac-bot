@@ -302,51 +302,48 @@ def decode_v3_dict(frame_dict: Mapping[str, np.ndarray]) -> RoomSnapshot:
         grid_h=grid_h,
     )
 
-    # Decode minimap
-    mm_raw = frame_dict["minimap"]
+    # Decode minimap (vectorized filter for shown cells)
+    mm_raw = np.rint(frame_dict["minimap"]).astype(np.int32)
+    shown_indices = np.flatnonzero(mm_raw & 1)
     mm_cells: list[MinimapCell] = []
     cur_indices: list[int] = []
     cur_clear_flags: list[bool] = []
-    for idx, val in enumerate(mm_raw):
-        bits = unpack_bits(val, V3.MAP_BITS)
-        if bits["shown"]:
-            row, col = divmod(idx, V3.MAP_SIDE)
-            cell = MinimapCell(
-                idx=idx,
-                row=row,
-                col=col,
-                visited=bool(bits["visited"]),
-                clear=bool(bits["clear"]),
-                current=bool(bits["current"]),
-                icon=bits["icon"],
-            )
-            mm_cells.append(cell)
-            if cell.current:
-                cur_indices.append(idx)
-                cur_clear_flags.append(cell.clear)
+    for idx_np in shown_indices:
+        idx = int(idx_np)
+        word = int(mm_raw[idx])
+        row, col = divmod(idx, V3.MAP_SIDE)
+        cell = MinimapCell(
+            idx=idx,
+            row=row,
+            col=col,
+            visited=bool((word >> 1) & 1),
+            clear=bool((word >> 2) & 1),
+            current=bool((word >> 3) & 1),
+            icon=(word >> 4) & 63,
+        )
+        mm_cells.append(cell)
+        if cell.current:
+            cur_indices.append(idx)
+            cur_clear_flags.append(cell.clear)
 
-    # Decode room canvas (walkability + doors)
+    # Decode room canvas (vectorized walkability + door extraction)
     canvas = frame_dict["canvas"]
-    inside_grid = np.zeros((grid_h, grid_w), dtype=bool)
-    walkable = np.zeros((grid_h, grid_w), dtype=bool)
-    raw_doors: list[tuple[int, int, dict[str, int], dict[str, int]]] = []
+    w0_grid = np.rint(canvas[:grid_h, :grid_w, 0]).astype(np.int32)
+    inside_grid = (w0_grid & 1) != 0
+    coll_grid = (w0_grid >> 1) & 7
+    solid_grid = ((w0_grid >> 4) & 1) != 0
+    pit_grid = ((w0_grid >> 5) & 1) != 0
+    if can_fly:
+        walkable = inside_grid & (~solid_grid) & ((coll_grid == 0) | pit_grid)
+    else:
+        walkable = inside_grid & (~solid_grid) & (~pit_grid) & (coll_grid == 0)
 
-    for r in range(grid_h):
-        for c in range(grid_w):
-            w0 = unpack_bits(canvas[r, c, 0], V3.ROOM_W0)
-            inside = bool(w0["inside"])
-            inside_grid[r, c] = inside
-            if w0["door"]:
-                w1 = unpack_bits(canvas[r, c, 1], V3.ROOM_W1)
-                raw_doors.append((c, r, w0, w1))
-            if inside:
-                blocked = bool(w0["solid"]) or (bool(w0["pit"]) and not can_fly) or (w0["collision"] not in (0,))
-                if can_fly and w0["pit"] and not w0["solid"]:
-                    blocked = False
-                walkable[r, c] = not blocked
-
+    door_coords = np.argwhere(((w0_grid >> 8) & 1) != 0)
     doors: list[DoorInfo] = []
-    for c, r, w0, w1 in raw_doors:
+    for r_np, c_np in door_coords:
+        r, c = int(r_np), int(c_np)
+        w0 = int(w0_grid[r, c])
+        w1 = int(round(float(canvas[r, c, 1])))
         cx, cy = cell_center(c, r)
         direction = _infer_door_direction(c, r, inside_grid, grid_w, grid_h)
         doors.append(
@@ -355,13 +352,13 @@ def decode_v3_dict(frame_dict: Mapping[str, np.ndarray]) -> RoomSnapshot:
                 row=r,
                 x=cx,
                 y=cy,
-                open=bool(w0["door_open"]),
-                locked=bool(w0["door_locked"]),
-                target_type=int(w0["door_target"]),
-                visited=bool(w0["visited"]),
-                clear=bool(w0["clear"]),
-                variant=int(w1["door_variant"]),
-                state=int(w1["door_state"]),
+                open=bool((w0 >> 9) & 1),
+                locked=bool((w0 >> 10) & 1),
+                target_type=(w0 >> 11) & 63,
+                visited=bool((w0 >> 17) & 1),
+                clear=bool((w0 >> 18) & 1),
+                variant=w1 & 63,
+                state=(w1 >> 6) & 15,
                 direction=direction,
             )
         )
@@ -371,31 +368,39 @@ def decode_v3_dict(frame_dict: Mapping[str, np.ndarray]) -> RoomSnapshot:
     enemies: list[EntityInfo] = []
     projectiles: list[EntityInfo] = []
     pickups: list[EntityInfo] = []
-    for i in range(len(E)):
-        row = E[i]
-        kind = int(round(float(row[_E_KIND])))
-        npc_flags = int(round(float(row[_E_NPC_FLAGS])))
-        ent = EntityInfo(
-            entity_type=int(round(float(row[_E_TYPE]))),
-            variant=int(round(float(row[_E_VARIANT]))),
-            subtype=int(round(float(row[_E_SUBTYPE]))),
-            x=float(row[_E_X]),
-            y=float(row[_E_Y]),
-            vx=float(row[_E_VX]),
-            vy=float(row[_E_VY]),
-            size=float(row[_E_SIZE]),
-            collision_damage=float(row[_E_CDMG]),
-            kind=kind,
-            npc_flags=npc_flags,
-            boss_hp=float(row[_E_BOSS_HP]),
-        )
-        # Filter hostile enemies: vulnerable, door-shutting, or hostile NPC (excluding neutral fireplaces/etc. unless flagged)
-        if ent.is_vulnerable or ent.can_shut_doors or (ent.is_enemy and kind == V3.ENTITY_KIND["npc"]):
-            enemies.append(ent)
-        elif kind in (V3.ENTITY_KIND["projectile"], V3.ENTITY_KIND["laser"]):
-            projectiles.append(ent)
-        elif kind == V3.ENTITY_KIND["pickup"]:
-            pickups.append(ent)
+    n_e = len(E)
+    if n_e > 0:
+        kinds_e = np.rint(E[:, _E_KIND]).astype(np.int32)
+        nflags_e = np.rint(E[:, _E_NPC_FLAGS]).astype(np.int32)
+        is_hostile = ((nflags_e & 2) != 0) | ((nflags_e & 8) != 0) | (((nflags_e & 1) != 0) & (kinds_e == V3.ENTITY_KIND["npc"]))
+        is_proj_e = (kinds_e == V3.ENTITY_KIND["projectile"]) | (kinds_e == V3.ENTITY_KIND["laser"])
+        is_pick_e = kinds_e == V3.ENTITY_KIND["pickup"]
+        relevant = np.flatnonzero(is_hostile | is_proj_e | is_pick_e)
+        for i_np in relevant:
+            i = int(i_np)
+            row = E[i]
+            kind = int(kinds_e[i])
+            npc_flags = int(nflags_e[i])
+            ent = EntityInfo(
+                entity_type=int(round(float(row[_E_TYPE]))),
+                variant=int(round(float(row[_E_VARIANT]))),
+                subtype=int(round(float(row[_E_SUBTYPE]))),
+                x=float(row[_E_X]),
+                y=float(row[_E_Y]),
+                vx=float(row[_E_VX]),
+                vy=float(row[_E_VY]),
+                size=float(row[_E_SIZE]),
+                collision_damage=float(row[_E_CDMG]),
+                kind=kind,
+                npc_flags=npc_flags,
+                boss_hp=float(row[_E_BOSS_HP]),
+            )
+            if is_hostile[i]:
+                enemies.append(ent)
+            elif is_proj_e[i]:
+                projectiles.append(ent)
+            else:
+                pickups.append(ent)
 
     room_clear = all(cur_clear_flags) if cur_clear_flags else (len(enemies) == 0)
 

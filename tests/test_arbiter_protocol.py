@@ -20,6 +20,7 @@ from arbiter.protocol import (
 def test_parse_and_roundtrip_all_intent_types():
     payloads = [
         {"type": "goal", "kind": "clear", "target": None, "timeout_frames": 180, "id": "g1"},
+        {"type": "goal", "kind": "clear", "target": None, "timeout_frames": 180, "style": "speedrun", "id": "g1s"},
         {"type": "goal", "kind": "goto_cell", "target": [7, 4], "timeout_frames": 120, "id": "g2"},
         {"type": "goal", "kind": "goto_door", "target": [14, 4], "timeout_frames": 240},
         {"type": "goal", "kind": "hold", "target": None, "timeout_frames": 60},

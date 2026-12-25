@@ -1,7 +1,11 @@
 """Fast vectorized public visible-v3 observation encoder for L1 combat RL.
 
-Strictly encodes public visible-v3 fields (P, local, E) plus previous factored
-action and an M3-ready goal vector slot. Never reads privileged engine state.
+Strictly encodes public visible-v3 fields:
+  - P (player stats, position, velocity, health, room geometry)
+  - Full-room 16x28 canvas (terrain, obstacles, pits, doors, player & goal markers)
+  - E (entities with type, variant, kind, anim_id, champion, height/fall, sprite_frame, flip_x)
+  - Previous factored action and goal vector (clear / goto_cell / hold; goto_door aliases goto_cell)
+Never reads privileged engine state.
 """
 from __future__ import annotations
 
@@ -13,18 +17,21 @@ import numpy as np
 from isaac_bridge import schema_v3 as V3
 from isaac_bridge.isaac_gym import decode as decode_gym_obs
 
-from arbiter.obs import cell_center
-from arbiter.protocol import GoalIntent, GoalKind
+from arbiter.obs import cell_center, cell_of_pos
+from arbiter.protocol import CombatStyle, GoalIntent, GoalKind
 
 MAX_ENTITIES = 64
-LOCAL_CHANNELS = 7
-LOCAL_SIDE = V3.LOCAL_SIDE  # 9
+CANVAS_CHANNELS = 10  # inside, solid, pit, destr, hazard, door, door_open, walkable, player_pos, goal_pos
+CANVAS_H = V3.CANVAS_H  # 16
+CANVAS_W = V3.CANVAS_W  # 28
 PLAYER_DIM = 24
-ENTITY_NUM_DIM = 22
+ENTITY_NUM_DIM = 28  # 22 geometry/flags + champion(2) + height + fall + sprite_frame + flip_x
 PREV_ACTION_DIM = V3.HEAD_SIZES[0] + V3.HEAD_SIZES[1]  # 9 + 5 = 14
-GOAL_DIM = 8  # 4 kind one-hot + rel_tx, rel_ty, dist, active
+GOAL_DIM = 8  # [clear, goto_cell, style_speedrun, hold, rel_tx, rel_ty, dist, active]
 ENTITY_TYPE_BUCKETS = 1024
+ENTITY_VARIANT_BUCKETS = 64
 ENTITY_KIND_BUCKETS = 16
+ENTITY_ANIM_BUCKETS = 256
 
 # Precomputed P column indices
 _P_X = V3.col(V3.P_COLS, "x")
@@ -49,20 +56,28 @@ _P_GH = V3.col(V3.P_COLS, "grid_h")
 
 # Precomputed E column indices
 _E_TYPE = V3.col(V3.E_COLS, "type")
+_E_VARIANT = V3.col(V3.E_COLS, "variant")
 _E_X = V3.col(V3.E_COLS, "x")
 _E_Y = V3.col(V3.E_COLS, "y")
 _E_VX = V3.col(V3.E_COLS, "vx")
 _E_VY = V3.col(V3.E_COLS, "vy")
 _E_SIZE = V3.col(V3.E_COLS, "size")
 _E_CDMG = V3.col(V3.E_COLS, "cdmg")
+_E_SPRITE_FRAME = V3.col(V3.E_COLS, "sprite_frame")
 _E_KIND = V3.col(V3.E_COLS, "kind")
 _E_NPC_FLAGS = V3.col(V3.E_COLS, "npc_flags")
+_E_FLIP_X = V3.col(V3.E_COLS, "flip_x")
+_E_CHAMPION = V3.col(V3.E_COLS, "champion")
 _E_BOSS_HP = V3.col(V3.E_COLS, "boss_hp")
+_E_HEIGHT = V3.col(V3.E_COLS, "height")
+_E_FALL = V3.col(V3.E_COLS, "fall")
+_E_ANIM_ID = V3.col(V3.E_COLS, "anim_id")
 
+# GOTO_DOOR is unified with GOTO_CELL at the combat policy interface.
 _GOAL_KIND_INDEX = {
     GoalKind.CLEAR: 0,
     GoalKind.GOTO_CELL: 1,
-    GoalKind.GOTO_DOOR: 2,
+    GoalKind.GOTO_DOOR: 1,
     GoalKind.HOLD: 3,
 }
 
@@ -71,15 +86,17 @@ _GOAL_KIND_INDEX = {
 class EncodedObs:
     """Single encoded combat frame (numpy arrays ready for batching/GPU upload)."""
 
-    player: np.ndarray        # (PLAYER_DIM,) float32
-    local: np.ndarray         # (LOCAL_CHANNELS, 9, 9) float32
-    entities: np.ndarray      # (MAX_ENTITIES, ENTITY_NUM_DIM) float32
-    entity_type: np.ndarray   # (MAX_ENTITIES,) int64
-    entity_kind: np.ndarray   # (MAX_ENTITIES,) int64
-    entity_mask: np.ndarray   # (MAX_ENTITIES,) bool
-    prev_action: np.ndarray   # (PREV_ACTION_DIM,) float32
-    goal: np.ndarray          # (GOAL_DIM,) float32
-    aim_label: int            # 0=none, 1=UP, 2=RIGHT, 3=DOWN, 4=LEFT (public geometry aux target)
+    player: np.ndarray          # (PLAYER_DIM,) float32
+    canvas: np.ndarray          # (CANVAS_CHANNELS, 16, 28) float32
+    entities: np.ndarray        # (MAX_ENTITIES, ENTITY_NUM_DIM) float32
+    entity_type: np.ndarray     # (MAX_ENTITIES,) int64
+    entity_variant: np.ndarray  # (MAX_ENTITIES,) int64
+    entity_kind: np.ndarray     # (MAX_ENTITIES,) int64
+    entity_anim: np.ndarray     # (MAX_ENTITIES,) int64
+    entity_mask: np.ndarray     # (MAX_ENTITIES,) bool
+    prev_action: np.ndarray     # (PREV_ACTION_DIM,) float32
+    goal: np.ndarray            # (GOAL_DIM,) float32
+    aim_label: int              # 0=none, 1=UP, 2=RIGHT, 3=DOWN, 4=LEFT (public geometry aux target)
 
 
 def encode_prev_action(move: int | None, shoot: int | None) -> np.ndarray:
@@ -91,8 +108,17 @@ def encode_prev_action(move: int | None, shoot: int | None) -> np.ndarray:
     return out
 
 
-def encode_goal(goal: GoalIntent | None, px: float, py: float) -> np.ndarray:
+def encode_goal(
+    goal: GoalIntent | None,
+    px: float,
+    py: float,
+    *,
+    style: CombatStyle | None = None,
+) -> np.ndarray:
+    """Encode GoalIntent + tactical style (0=steady, 1=speedrun) into GOAL_DIM=8 vector."""
     out = np.zeros(GOAL_DIM, dtype=np.float32)
+    eff_style = style if style is not None else (goal.style if goal is not None else CombatStyle.STEADY)
+    out[2] = 1.0 if eff_style == CombatStyle.SPEEDRUN else 0.0
     if goal is None:
         out[0] = 1.0  # default CLEAR
         return out
@@ -114,35 +140,91 @@ def empty_encoded_obs(
     prev_move: int | None = None,
     prev_shoot: int | None = None,
     goal: GoalIntent | None = None,
+    style: CombatStyle | None = None,
 ) -> EncodedObs:
     return EncodedObs(
         player=np.zeros(PLAYER_DIM, dtype=np.float32),
-        local=np.zeros((LOCAL_CHANNELS, LOCAL_SIDE, LOCAL_SIDE), dtype=np.float32),
+        canvas=np.zeros((CANVAS_CHANNELS, CANVAS_H, CANVAS_W), dtype=np.float32),
         entities=np.zeros((MAX_ENTITIES, ENTITY_NUM_DIM), dtype=np.float32),
         entity_type=np.zeros(MAX_ENTITIES, dtype=np.int64),
+        entity_variant=np.zeros(MAX_ENTITIES, dtype=np.int64),
         entity_kind=np.zeros(MAX_ENTITIES, dtype=np.int64),
+        entity_anim=np.zeros(MAX_ENTITIES, dtype=np.int64),
         entity_mask=np.zeros(MAX_ENTITIES, dtype=bool),
         prev_action=encode_prev_action(prev_move, prev_shoot),
-        goal=encode_goal(goal, 0.0, 0.0),
+        goal=encode_goal(goal, 0.0, 0.0, style=style),
         aim_label=0,
     )
 
 
-def _decode_local_patch(local_raw: np.ndarray, can_fly: bool) -> np.ndarray:
-    """Vectorized 9x9 visible-v3 local patch bitfield decoding -> (7, 9, 9) float32."""
-    w0 = np.rint(local_raw[:, :, 0]).astype(np.int32)
+def _decode_room_canvas(
+    canvas_raw: np.ndarray,
+    *,
+    can_fly: bool,
+    player_cell: tuple[int, int] | None,
+    goal_cell: tuple[int, int] | None,
+) -> np.ndarray:
+    """Vectorized full-room 16x28 visible-v3 canvas decoding -> (10, 16, 28) float32.
+
+    Channels:
+      0: inside, 1: solid, 2: pit, 3: destructible, 4: hazard,
+      5: door, 6: door_open (unlocked), 7: walkable, 8: player_pos, 9: goal_pos
+    """
+    w0 = np.rint(canvas_raw[:, :, 0]).astype(np.int32)
     inside = (w0 & 1).astype(np.float32)
     coll = (w0 >> 1) & 7
     solid = ((w0 >> 4) & 1).astype(np.float32)
     pit = ((w0 >> 5) & 1).astype(np.float32)
     destr = ((w0 >> 6) & 1).astype(np.float32)
     hazard = ((w0 >> 7) & 1).astype(np.float32)
-    door_open = (((w0 >> 8) & 1) & ((w0 >> 9) & 1)).astype(np.float32)
+    door = ((w0 >> 8) & 1).astype(np.float32)
+    door_open = (((w0 >> 8) & 1) & ((w0 >> 9) & 1) & (1 - ((w0 >> 10) & 1))).astype(np.float32)
     if can_fly:
         walkable = ((w0 & 1) == 1) & (((w0 >> 4) & 1) == 0) & ((coll == 0) | (((w0 >> 5) & 1) == 1))
     else:
         walkable = ((w0 & 1) == 1) & (((w0 >> 4) & 1) == 0) & (((w0 >> 5) & 1) == 0) & (coll == 0)
-    return np.stack([inside, solid, pit, destr, hazard, door_open, walkable.astype(np.float32)], axis=0)
+
+    player_pos = np.zeros((CANVAS_H, CANVAS_W), dtype=np.float32)
+    if player_cell is not None:
+        pc, pr = player_cell
+        if 0 <= pc < CANVAS_W and 0 <= pr < CANVAS_H:
+            player_pos[pr, pc] = 1.0
+
+    goal_pos = np.zeros((CANVAS_H, CANVAS_W), dtype=np.float32)
+    if goal_cell is not None:
+        gc, gr = goal_cell
+        if 0 <= gc < CANVAS_W and 0 <= gr < CANVAS_H:
+            goal_pos[gr, gc] = 1.0
+
+    return np.stack(
+        [
+            inside,
+            solid,
+            pit,
+            destr,
+            hazard,
+            door,
+            door_open,
+            walkable.astype(np.float32),
+            player_pos,
+            goal_pos,
+        ],
+        axis=0,
+    )
+
+
+def _bucket_variant(variants: np.ndarray) -> np.ndarray:
+    """Preserve variants 0..31 exactly and hash larger variants into 32..63."""
+    return np.where(
+        variants < 0,
+        0,
+        np.where(variants < 32, variants, 32 + (variants % (ENTITY_VARIANT_BUCKETS - 32))),
+    )
+
+
+def _bucket_anim(anim_ids: np.ndarray) -> np.ndarray:
+    """Map public anim_id hashes to [0, ENTITY_ANIM_BUCKETS) with 0 reserved for none."""
+    return np.where(anim_ids == 0, 0, 1 + (np.abs(anim_ids) % (ENTITY_ANIM_BUCKETS - 1)))
 
 
 def encode_v3_dict(
@@ -151,14 +233,15 @@ def encode_v3_dict(
     prev_move: int | None = None,
     prev_shoot: int | None = None,
     goal: GoalIntent | None = None,
+    style: CombatStyle | None = None,
 ) -> EncodedObs:
     """Encode an unpacked visible-v3 frame dict into fixed-shape RL tensors."""
     P = frame_dict["P"]
     if len(P) == 0:
-        return empty_encoded_obs(prev_move=prev_move, prev_shoot=prev_shoot, goal=goal)
+        return empty_encoded_obs(prev_move=prev_move, prev_shoot=prev_shoot, goal=goal, style=style)
     p0 = P[0]
     if int(round(float(p0[_P_DEAD]))) != 0:
-        return empty_encoded_obs(prev_move=prev_move, prev_shoot=prev_shoot, goal=goal)
+        return empty_encoded_obs(prev_move=prev_move, prev_shoot=prev_shoot, goal=goal, style=style)
 
     px = float(p0[_P_X])
     py = float(p0[_P_Y])
@@ -166,18 +249,28 @@ def encode_v3_dict(
     pvy = float(p0[_P_VY])
     gw = max(3.0, float(p0[_P_GW]))
     gh = max(3.0, float(p0[_P_GH]))
+    gw_i = max(1, min(CANVAS_W, int(round(gw))))
+    gh_i = max(1, min(CANVAS_H, int(round(gh))))
     can_fly = bool(int(round(float(p0[_P_CAN_FLY]))))
+    p_cell = cell_of_pos(px, py, gw_i, gh_i)
+    g_cell = goal.target if (goal is not None and goal.target is not None) else None
 
-    # Local 9x9 terrain patch
-    local_raw = frame_dict["local"][0] if "local" in frame_dict and len(frame_dict["local"]) > 0 else np.zeros((LOCAL_SIDE, LOCAL_SIDE, V3.ROOM_WORDS), dtype=np.float32)
-    local = _decode_local_patch(local_raw, can_fly=can_fly)
+    # Full-room 16x28 terrain + player/goal spatial canvas
+    canvas_raw = (
+        frame_dict["canvas"]
+        if "canvas" in frame_dict and frame_dict["canvas"].shape[:2] == (CANVAS_H, CANVAS_W)
+        else np.zeros((CANVAS_H, CANVAS_W, V3.ROOM_WORDS), dtype=np.float32)
+    )
+    canvas = _decode_room_canvas(canvas_raw, can_fly=can_fly, player_cell=p_cell, goal_cell=g_cell)
 
     # Entities (vectorized)
     E = frame_dict["E"]
     n_ent = min(len(E), MAX_ENTITIES)
     ent_num = np.zeros((MAX_ENTITIES, ENTITY_NUM_DIM), dtype=np.float32)
     ent_type = np.zeros(MAX_ENTITIES, dtype=np.int64)
+    ent_variant = np.zeros(MAX_ENTITIES, dtype=np.int64)
     ent_kind = np.zeros(MAX_ENTITIES, dtype=np.int64)
+    ent_anim = np.zeros(MAX_ENTITIES, dtype=np.int64)
     ent_mask = np.zeros(MAX_ENTITIES, dtype=bool)
 
     enemy_count = 0
@@ -185,7 +278,7 @@ def encode_v3_dict(
     aim_label = 0
 
     if n_ent > 0:
-        e_sub = E[:n_ent]
+        e_sub = np.nan_to_num(E[:n_ent], nan=0.0, posinf=0.0, neginf=0.0)
         ex = e_sub[:, _E_X]
         ey = e_sub[:, _E_Y]
         evx = e_sub[:, _E_VX]
@@ -199,6 +292,8 @@ def encode_v3_dict(
 
         kinds = np.rint(e_sub[:, _E_KIND]).astype(np.int64)
         types = np.rint(e_sub[:, _E_TYPE]).astype(np.int64)
+        variants = np.rint(e_sub[:, _E_VARIANT]).astype(np.int64)
+        anims = np.rint(e_sub[:, _E_ANIM_ID]).astype(np.int64)
         nflags = np.rint(e_sub[:, _E_NPC_FLAGS]).astype(np.int64)
 
         is_enemy = ((nflags & 1) != 0).astype(np.float32)
@@ -213,6 +308,10 @@ def encode_v3_dict(
 
         aligned_h = np.exp(-np.abs(dy) / 28.0).astype(np.float32)
         aligned_v = np.exp(-np.abs(dx) / 28.0).astype(np.float32)
+
+        champ_raw = e_sub[:, _E_CHAMPION]
+        is_champ = (champ_raw > 0.5).astype(np.float32)
+        champ_norm = np.clip(champ_raw / 25.0, 0.0, 1.0).astype(np.float32)
 
         ent_num[:n_ent, 0] = np.clip(dx / 200.0, -8.0, 8.0)
         ent_num[:n_ent, 1] = np.clip(dy / 200.0, -8.0, 8.0)
@@ -236,9 +335,17 @@ def encode_v3_dict(
         ent_num[:n_ent, 19] = is_pickup
         ent_num[:n_ent, 20] = aligned_h
         ent_num[:n_ent, 21] = aligned_v
+        ent_num[:n_ent, 22] = is_champ
+        ent_num[:n_ent, 23] = champ_norm
+        ent_num[:n_ent, 24] = np.clip(e_sub[:, _E_HEIGHT] / 80.0, -4.0, 4.0)
+        ent_num[:n_ent, 25] = np.clip(e_sub[:, _E_FALL] / 20.0, -4.0, 4.0)
+        ent_num[:n_ent, 26] = np.clip(e_sub[:, _E_SPRITE_FRAME] / 30.0, 0.0, 4.0)
+        ent_num[:n_ent, 27] = (e_sub[:, _E_FLIP_X] > 0.5).astype(np.float32)
 
         ent_type[:n_ent] = np.where((types >= 0) & (types < ENTITY_TYPE_BUCKETS), types, ENTITY_TYPE_BUCKETS - 1)
+        ent_variant[:n_ent] = _bucket_variant(variants)
         ent_kind[:n_ent] = np.where((kinds >= 0) & (kinds < ENTITY_KIND_BUCKETS), kinds, ENTITY_KIND_BUCKETS - 1)
+        ent_anim[:n_ent] = _bucket_anim(anims)
         ent_mask[:n_ent] = True
 
         hostile_mask = (is_vuln > 0.5) | (can_shut > 0.5) | ((is_enemy > 0.5) & (kinds == V3.ENTITY_KIND["npc"]))
@@ -297,13 +404,15 @@ def encode_v3_dict(
 
     return EncodedObs(
         player=player,
-        local=local,
+        canvas=canvas,
         entities=ent_num,
         entity_type=ent_type,
+        entity_variant=ent_variant,
         entity_kind=ent_kind,
+        entity_anim=ent_anim,
         entity_mask=ent_mask,
         prev_action=encode_prev_action(prev_move, prev_shoot),
-        goal=encode_goal(goal, px, py),
+        goal=encode_goal(goal, px, py, style=style),
         aim_label=aim_label,
     )
 
@@ -314,14 +423,15 @@ def encode_obs(
     prev_move: int | None = None,
     prev_shoot: int | None = None,
     goal: GoalIntent | None = None,
+    style: CombatStyle | None = None,
 ) -> EncodedObs:
     """Encode a live Gymnasium observation or unpacked visible-v3 dict."""
     if "P" in obs and "E" in obs:
-        return encode_v3_dict(obs, prev_move=prev_move, prev_shoot=prev_shoot, goal=goal)
+        return encode_v3_dict(obs, prev_move=prev_move, prev_shoot=prev_shoot, goal=goal, style=style)
     length = int(obs.get("length", 0))
     if length <= 0:
-        return empty_encoded_obs(prev_move=prev_move, prev_shoot=prev_shoot, goal=goal)
-    return encode_v3_dict(decode_gym_obs(obs), prev_move=prev_move, prev_shoot=prev_shoot, goal=goal)
+        return empty_encoded_obs(prev_move=prev_move, prev_shoot=prev_shoot, goal=goal, style=style)
+    return encode_v3_dict(decode_gym_obs(obs), prev_move=prev_move, prev_shoot=prev_shoot, goal=goal, style=style)
 
 
 def encode_batch_obs(
@@ -335,10 +445,12 @@ def encode_batch_obs(
     lengths = vec_obs["length"]
     n = len(lengths)
     player = np.empty((n, PLAYER_DIM), dtype=np.float32)
-    local = np.empty((n, LOCAL_CHANNELS, LOCAL_SIDE, LOCAL_SIDE), dtype=np.float32)
+    canvas = np.empty((n, CANVAS_CHANNELS, CANVAS_H, CANVAS_W), dtype=np.float32)
     entities = np.empty((n, MAX_ENTITIES, ENTITY_NUM_DIM), dtype=np.float32)
     entity_type = np.empty((n, MAX_ENTITIES), dtype=np.int64)
+    entity_variant = np.empty((n, MAX_ENTITIES), dtype=np.int64)
     entity_kind = np.empty((n, MAX_ENTITIES), dtype=np.int64)
+    entity_anim = np.empty((n, MAX_ENTITIES), dtype=np.int64)
     entity_mask = np.empty((n, MAX_ENTITIES), dtype=bool)
     prev_action = np.empty((n, PREV_ACTION_DIM), dtype=np.float32)
     goal = np.empty((n, GOAL_DIM), dtype=np.float32)
@@ -353,10 +465,12 @@ def encode_batch_obs(
             goal=g,
         )
         player[i] = enc.player
-        local[i] = enc.local
+        canvas[i] = enc.canvas
         entities[i] = enc.entities
         entity_type[i] = enc.entity_type
+        entity_variant[i] = enc.entity_variant
         entity_kind[i] = enc.entity_kind
+        entity_anim[i] = enc.entity_anim
         entity_mask[i] = enc.entity_mask
         prev_action[i] = enc.prev_action
         goal[i] = enc.goal
@@ -364,10 +478,12 @@ def encode_batch_obs(
 
     return {
         "player": player,
-        "local": local,
+        "canvas": canvas,
         "entities": entities,
         "entity_type": entity_type,
+        "entity_variant": entity_variant,
         "entity_kind": entity_kind,
+        "entity_anim": entity_anim,
         "entity_mask": entity_mask,
         "prev_action": prev_action,
         "goal": goal,

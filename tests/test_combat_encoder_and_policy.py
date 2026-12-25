@@ -6,10 +6,11 @@ from isaac_bridge import schema_v3 as V3
 
 from arbiter.protocol import GoalIntent, GoalKind
 from combat.obs_encoder import (
+    CANVAS_CHANNELS,
+    CANVAS_H,
+    CANVAS_W,
     ENTITY_NUM_DIM,
     GOAL_DIM,
-    LOCAL_CHANNELS,
-    LOCAL_SIDE,
     MAX_ENTITIES,
     PLAYER_DIM,
     PREV_ACTION_DIM,
@@ -20,11 +21,12 @@ from combat.policy import CombatPolicy, MOVE_CLASSES, PolicyConfig, SHOOT_CLASSE
 
 def _make_v3_frame(enemies=None, dead=0):
     gw, gh = 15, 9
-    local = np.zeros((1, LOCAL_SIDE, LOCAL_SIDE, V3.ROOM_WORDS), dtype=np.float32)
-    local[0, :, :, 0] = 1.0  # inside=1, coll=0, solid=0, walkable=1
+    canvas = np.zeros((CANVAS_H, CANVAS_W, V3.ROOM_WORDS), dtype=np.float32)
+    canvas[1 : gh - 1, 1 : gw - 1, 0] = 1.0  # inside=1, coll=0, solid=0, walkable=1
+    canvas[0, 7, 0] = float((1 << 8) | (1 << 9))  # open door at (7, 0)
     P = np.zeros((1, V3.PF), dtype=np.float32)
-    P[0, V3.col(V3.P_COLS, "x")] = 240.0
-    P[0, V3.col(V3.P_COLS, "y")] = 180.0
+    P[0, V3.col(V3.P_COLS, "x")] = 240.0  # col 6
+    P[0, V3.col(V3.P_COLS, "y")] = 180.0  # row 4
     P[0, V3.col(V3.P_COLS, "hearts")] = 6.0
     P[0, V3.col(V3.P_COLS, "max_hearts")] = 6.0
     P[0, V3.col(V3.P_COLS, "grid_w")] = gw
@@ -35,11 +37,15 @@ def _make_v3_frame(enemies=None, dead=0):
     E = np.zeros((len(enemies or []), V3.EF), dtype=np.float32)
     for i, (ex, ey, kind, nflags) in enumerate(enemies or []):
         E[i, V3.col(V3.E_COLS, "type")] = 10
+        E[i, V3.col(V3.E_COLS, "variant")] = 2
         E[i, V3.col(V3.E_COLS, "x")] = ex
         E[i, V3.col(V3.E_COLS, "y")] = ey
         E[i, V3.col(V3.E_COLS, "kind")] = kind
         E[i, V3.col(V3.E_COLS, "npc_flags")] = nflags
-    return {"P": P, "local": local, "E": E}
+        E[i, V3.col(V3.E_COLS, "champion")] = 3.0
+        E[i, V3.col(V3.E_COLS, "height")] = -40.0
+        E[i, V3.col(V3.E_COLS, "anim_id")] = 12345
+    return {"P": P, "canvas": canvas, "E": E}
 
 
 def test_encode_obs_shapes_and_public_aim_label():
@@ -48,14 +54,26 @@ def test_encode_obs_shapes_and_public_aim_label():
     enc = encode_obs(frame, prev_move=3, prev_shoot=2, goal=goal)
 
     assert enc.player.shape == (PLAYER_DIM,)
-    assert enc.local.shape == (LOCAL_CHANNELS, LOCAL_SIDE, LOCAL_SIDE)
+    assert enc.canvas.shape == (CANVAS_CHANNELS, CANVAS_H, CANVAS_W)
+    assert enc.canvas[5, 0, 7] == 1.0 and enc.canvas[6, 0, 7] == 1.0  # door & door_open on full room canvas
+    assert enc.canvas[7, 4, 6] == 1.0  # walkable interior
+    assert enc.canvas[8, 4, 6] == 1.0  # player_pos marker at (col=6, row=4)
+    assert enc.canvas[9, 4, 10] == 1.0  # goal_pos marker at (col=10, row=4)
     assert enc.entities.shape == (MAX_ENTITIES, ENTITY_NUM_DIM)
+    assert enc.entity_variant[0] == 2
+    assert enc.entity_anim[0] > 0
+    assert enc.entities[0, 22] == 1.0  # champion flag
+    assert enc.entities[0, 24] < 0.0   # jump height encoded
     assert enc.entity_mask.sum() == 1
     assert enc.prev_action.shape == (PREV_ACTION_DIM,)
     assert enc.prev_action[3] == 1.0 and enc.prev_action[9 + 2] == 1.0
     assert enc.goal.shape == (GOAL_DIM,)
     assert enc.goal[1] == 1.0 and enc.goal[7] == 1.0
     assert enc.aim_label == 2  # enemy directly to the right -> SHOOTRIGHT
+
+    # GOTO_DOOR aliases identically to GOTO_CELL at the policy input
+    enc_door = encode_obs(frame, goal=GoalIntent(kind=GoalKind.GOTO_DOOR, target=(10, 4)))
+    np.testing.assert_allclose(enc_door.goal, enc.goal)
 
 
 def test_encode_obs_handles_empty_and_dead_frames():
@@ -74,10 +92,12 @@ def test_policy_step_and_sequence_hidden_reset_equivalence():
     b, t = 2, 5
     obs_seq = {
         "player": torch.randn(b, t, PLAYER_DIM),
-        "local": torch.randn(b, t, LOCAL_CHANNELS, LOCAL_SIDE, LOCAL_SIDE),
+        "canvas": torch.randn(b, t, CANVAS_CHANNELS, CANVAS_H, CANVAS_W),
         "entities": torch.randn(b, t, MAX_ENTITIES, ENTITY_NUM_DIM),
         "entity_type": torch.randint(0, 32, (b, t, MAX_ENTITIES)),
+        "entity_variant": torch.randint(0, 16, (b, t, MAX_ENTITIES)),
         "entity_kind": torch.randint(0, 10, (b, t, MAX_ENTITIES)),
+        "entity_anim": torch.randint(0, 64, (b, t, MAX_ENTITIES)),
         "entity_mask": torch.zeros(b, t, MAX_ENTITIES, dtype=torch.bool),
         "prev_action": torch.zeros(b, t, PREV_ACTION_DIM),
         "goal": torch.zeros(b, t, GOAL_DIM),

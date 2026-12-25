@@ -9,11 +9,13 @@ from torch import nn
 from torch.distributions import Categorical
 
 from .obs_encoder import (
+    CANVAS_CHANNELS,
+    ENTITY_ANIM_BUCKETS,
     ENTITY_KIND_BUCKETS,
     ENTITY_NUM_DIM,
     ENTITY_TYPE_BUCKETS,
+    ENTITY_VARIANT_BUCKETS,
     GOAL_DIM,
-    LOCAL_CHANNELS,
     PLAYER_DIM,
     PREV_ACTION_DIM,
 )
@@ -29,15 +31,19 @@ class PolicyConfig:
     n_queries: int = 4
     n_attn_heads: int = 4
     use_gru: bool = True
+    use_aux_nav: bool = False
 
     def to_dict(self) -> dict[str, int | bool]:
-        return {
+        out: dict[str, int | bool] = {
             "hidden_dim": self.hidden_dim,
             "entity_dim": self.entity_dim,
             "n_queries": self.n_queries,
             "n_attn_heads": self.n_attn_heads,
             "use_gru": self.use_gru,
         }
+        if self.use_aux_nav:
+            out["use_aux_nav"] = True
+        return out
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, object]) -> "PolicyConfig":
@@ -47,6 +53,7 @@ class PolicyConfig:
             n_queries=int(raw.get("n_queries", 4)),
             n_attn_heads=int(raw.get("n_attn_heads", 4)),
             use_gru=bool(raw.get("use_gru", True)),
+            use_aux_nav=bool(raw.get("use_aux_nav", False)),
         )
 
 
@@ -58,8 +65,8 @@ def _ortho_init(module: nn.Module, gain: float = 1.0) -> None:
 
 
 class CombatPolicy(nn.Module):
-    """L1 combat Actor-Critic with Entity Cross-Attention, 9x9 local CNN, optional GRU,
-    factored move(9) + shoot(5) policy heads, and a public-geometry auxiliary aim head."""
+    """L1 combat Actor-Critic with Entity Cross-Attention, full-room 16x28 canvas CNN,
+    optional GRU, factored move(9) + shoot(5) policy heads, and public geometry aux heads."""
 
     def __init__(self, config: PolicyConfig | None = None) -> None:
         super().__init__()
@@ -79,10 +86,13 @@ class CombatPolicy(nn.Module):
         )
 
         # Entity token encoder + player-conditioned multi-query attention
+        # Encodes type, variant, kind, anim_id plus 28 geometric/telegraph/height features
         self.type_emb = nn.Embedding(ENTITY_TYPE_BUCKETS, 24)
-        self.kind_emb = nn.Embedding(ENTITY_KIND_BUCKETS, 12)
+        self.variant_emb = nn.Embedding(ENTITY_VARIANT_BUCKETS, 12)
+        self.kind_emb = nn.Embedding(ENTITY_KIND_BUCKETS, 8)
+        self.anim_emb = nn.Embedding(ENTITY_ANIM_BUCKETS, 12)
         self.entity_enc = nn.Sequential(
-            nn.Linear(ENTITY_NUM_DIM + 24 + 12, ed),
+            nn.Linear(ENTITY_NUM_DIM + 24 + 12 + 8 + 12, ed),
             nn.LayerNorm(ed),
             nn.GELU(),
             nn.Linear(ed, ed),
@@ -98,20 +108,24 @@ class CombatPolicy(nn.Module):
             batch_first=True,
         )
 
-        # 9x9 player-centered local terrain CNN
-        self.local_cnn = nn.Sequential(
-            nn.Conv2d(LOCAL_CHANNELS, 24, kernel_size=3, padding=1),
+        # Full-room 16x28 canvas CNN (sees every wall, rock, pit, door, player, and goal cell)
+        self.canvas_cnn = nn.Sequential(
+            nn.Conv2d(CANVAS_CHANNELS, 32, kernel_size=3, padding=1),      # 16x28 -> 16x28
             nn.GELU(),
-            nn.Conv2d(24, 32, kernel_size=3, stride=2, padding=1),  # 9x9 -> 5x5
+            nn.Conv2d(32, 48, kernel_size=3, stride=2, padding=1),         # 16x28 -> 8x14
+            nn.GELU(),
+            nn.Conv2d(48, 64, kernel_size=3, stride=2, padding=1),         # 8x14  -> 4x7
+            nn.GELU(),
+            nn.Conv2d(64, 64, kernel_size=3, padding=1),                   # 4x7   -> 4x7
             nn.GELU(),
             nn.Flatten(),
-            nn.Linear(32 * 5 * 5, 96),
-            nn.LayerNorm(96),
+            nn.Linear(64 * 4 * 7, 128),
+            nn.LayerNorm(128),
             nn.GELU(),
         )
 
         # Fusion -> temporal GRU -> Actor / Critic / Aux heads
-        fused_in = 128 + nq * ed + 96
+        fused_in = 128 + nq * ed + 128
         self.fusion = nn.Sequential(
             nn.Linear(fused_in, d),
             nn.LayerNorm(d),
@@ -126,6 +140,7 @@ class CombatPolicy(nn.Module):
         self.move_head = nn.Linear(d, MOVE_CLASSES)
         self.shoot_head = nn.Linear(d, SHOOT_CLASSES)
         self.aux_aim_head = nn.Linear(d, SHOOT_CLASSES)
+        self.aux_nav_head = nn.Linear(d, MOVE_CLASSES) if self.config.use_aux_nav else None
         self.value_head = nn.Linear(d, 1)
 
         # Orthogonal init for stable PPO updates
@@ -133,6 +148,8 @@ class CombatPolicy(nn.Module):
         _ortho_init(self.move_head, gain=0.01)
         _ortho_init(self.shoot_head, gain=0.01)
         _ortho_init(self.aux_aim_head, gain=0.1)
+        if self.aux_nav_head is not None:
+            _ortho_init(self.aux_nav_head, gain=0.1)
         _ortho_init(self.value_head, gain=1.0)
 
     def init_hidden(self, batch_size: int, device: torch.device) -> torch.Tensor:
@@ -147,7 +164,9 @@ class CombatPolicy(nn.Module):
             [
                 obs["entities"],
                 self.type_emb(obs["entity_type"]),
+                self.variant_emb(obs["entity_variant"]),
                 self.kind_emb(obs["entity_kind"]),
+                self.anim_emb(obs["entity_anim"]),
             ],
             dim=-1,
         )
@@ -162,8 +181,8 @@ class CombatPolicy(nn.Module):
         q = self.queries.unsqueeze(0) + self.player_to_query(p_feat).unsqueeze(1)  # (N, nq, ed)
         e_summary, _ = self.entity_attn(q, kv, kv, key_padding_mask=key_pad, need_weights=False)
 
-        l_feat = self.local_cnn(obs["local"])
-        fused = self.fusion(torch.cat([p_feat, e_summary.flatten(1), l_feat], dim=-1))
+        c_feat = self.canvas_cnn(obs["canvas"])
+        fused = self.fusion(torch.cat([p_feat, e_summary.flatten(1), c_feat], dim=-1))
         return fused
 
     def forward_step(
@@ -264,3 +283,42 @@ class CombatPolicy(nn.Module):
         logp = move_dist.log_prob(moves) + shoot_dist.log_prob(shoots)
         entropy = move_dist.entropy() + shoot_dist.entropy()
         return logp, entropy, values, aux_aim_logits
+
+    def evaluate_sequence_with_nav(
+        self,
+        obs_seq: Mapping[str, torch.Tensor],
+        dones_seq: torch.Tensor,
+        init_hidden: torch.Tensor,
+        moves: torch.Tensor,
+        shoots: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """M3 sequence evaluation also returning optional public-BFS aux_nav_logits."""
+        b, t = obs_seq["player"].shape[:2]
+        flat_obs = {k: v.reshape(b * t, *v.shape[2:]) for k, v in obs_seq.items()}
+        feats = self.encode_frame(flat_obs).reshape(b, t, self.config.hidden_dim)
+
+        if self.gru is not None:
+            h = init_hidden
+            outputs = []
+            for step in range(t):
+                keep = (1.0 - dones_seq[:, step]).view(1, b, 1)
+                h = h * keep
+                out_t, h = self.gru(feats[:, step : step + 1, :], h)
+                outputs.append(out_t)
+            seq_h = self.post_norm(torch.cat(outputs, dim=1))
+        else:
+            seq_h = self.post_norm(feats)
+
+        a_h = self.actor_mlp(seq_h)
+        c_h = self.critic_mlp(seq_h)
+        move_logits = self.move_head(a_h)
+        shoot_logits = self.shoot_head(a_h)
+        aux_aim_logits = self.aux_aim_head(a_h)
+        aux_nav_logits = self.aux_nav_head(a_h) if self.aux_nav_head is not None else None
+        values = self.value_head(c_h).squeeze(-1)
+
+        move_dist = Categorical(logits=move_logits)
+        shoot_dist = Categorical(logits=shoot_logits)
+        logp = move_dist.log_prob(moves) + shoot_dist.log_prob(shoots)
+        entropy = move_dist.entropy() + shoot_dist.entropy()
+        return logp, entropy, values, aux_aim_logits, aux_nav_logits

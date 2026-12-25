@@ -120,10 +120,12 @@ def evaluate_policy_on_pool(
                     obs_np = encode_batch_obs(vec_obs, prev_moves, prev_shoots)
                     obs_t = {
                         "player": torch.as_tensor(obs_np["player"], dtype=torch.float32, device=dev),
-                        "local": torch.as_tensor(obs_np["local"], dtype=torch.float32, device=dev),
+                        "canvas": torch.as_tensor(obs_np["canvas"], dtype=torch.float32, device=dev),
                         "entities": torch.as_tensor(obs_np["entities"], dtype=torch.float32, device=dev),
                         "entity_type": torch.as_tensor(obs_np["entity_type"], dtype=torch.long, device=dev),
+                        "entity_variant": torch.as_tensor(obs_np["entity_variant"], dtype=torch.long, device=dev),
                         "entity_kind": torch.as_tensor(obs_np["entity_kind"], dtype=torch.long, device=dev),
+                        "entity_anim": torch.as_tensor(obs_np["entity_anim"], dtype=torch.long, device=dev),
                         "entity_mask": torch.as_tensor(obs_np["entity_mask"], dtype=torch.bool, device=dev),
                         "prev_action": torch.as_tensor(obs_np["prev_action"], dtype=torch.float32, device=dev),
                         "goal": torch.as_tensor(obs_np["goal"], dtype=torch.float32, device=dev),

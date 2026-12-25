@@ -7,7 +7,7 @@ from typing import Any, Mapping
 import torch
 
 from arbiter.obs import RoomSnapshot
-from arbiter.protocol import CombatAction, GoalIntent
+from arbiter.protocol import CombatAction, CombatStyle, GoalIntent
 
 from .obs_encoder import encode_obs
 from .policy import CombatPolicy
@@ -28,11 +28,13 @@ class RLCombatPolicy:
         *,
         device: str | torch.device = "cpu",
         deterministic: bool = True,
+        default_style: CombatStyle = CombatStyle.STEADY,
     ) -> None:
         self.device = torch.device(device)
         self.policy = policy.to(self.device)
         self.policy.eval()
         self.deterministic = deterministic
+        self.default_style = default_style
 
         self._hidden = self.policy.init_hidden(1, self.device)
         self._prev_move: int | None = None
@@ -73,18 +75,22 @@ class RLCombatPolicy:
             self._prev_shoot = None
         self._last_room_id = snapshot.room_id
 
+        eff_style = active_goal.style if active_goal is not None else self.default_style
         enc = encode_obs(
             self._bound_obs,
             prev_move=self._prev_move,
             prev_shoot=self._prev_shoot,
             goal=active_goal,
+            style=eff_style,
         )
         obs_t = {
             "player": torch.as_tensor(enc.player, dtype=torch.float32, device=self.device).unsqueeze(0),
-            "local": torch.as_tensor(enc.local, dtype=torch.float32, device=self.device).unsqueeze(0),
+            "canvas": torch.as_tensor(enc.canvas, dtype=torch.float32, device=self.device).unsqueeze(0),
             "entities": torch.as_tensor(enc.entities, dtype=torch.float32, device=self.device).unsqueeze(0),
             "entity_type": torch.as_tensor(enc.entity_type, dtype=torch.long, device=self.device).unsqueeze(0),
+            "entity_variant": torch.as_tensor(enc.entity_variant, dtype=torch.long, device=self.device).unsqueeze(0),
             "entity_kind": torch.as_tensor(enc.entity_kind, dtype=torch.long, device=self.device).unsqueeze(0),
+            "entity_anim": torch.as_tensor(enc.entity_anim, dtype=torch.long, device=self.device).unsqueeze(0),
             "entity_mask": torch.as_tensor(enc.entity_mask, dtype=torch.bool, device=self.device).unsqueeze(0),
             "prev_action": torch.as_tensor(enc.prev_action, dtype=torch.float32, device=self.device).unsqueeze(0),
             "goal": torch.as_tensor(enc.goal, dtype=torch.float32, device=self.device).unsqueeze(0),

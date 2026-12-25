@@ -1,0 +1,91 @@
+"""Train M3 Full-Room Goal-Conditioned (clear / goto_cell / hold) RL policy on real AB+ rooms
+(normal 1x1, large 2x1/1x2/2x2, Basement Bosses, Minibosses, and cleared obstacle rooms)."""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+from combat.ppo_m3 import M3PPOConfig, train_m3_ppo
+from combat.room_catalog import RoomCatalog
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Train M3 Full-Room Goal-Conditioned PPO on real AB+ rooms")
+    parser.add_argument("--catalog", type=str, default="runs/m3_catalog/rooms_catalog.json")
+    parser.add_argument("--run-dir", type=str, default="runs/m3_ppo")
+    parser.add_argument("--init-from", type=str, default="none", help="Optional warm-start checkpoint (weights only)")
+    parser.add_argument("--resume", type=str, default=None, help="Resume full M3 checkpoint (weights + optimizer)")
+    parser.add_argument("--num-envs", type=int, default=16)
+    parser.add_argument("--rollout-steps", type=int, default=128)
+    parser.add_argument("--chunk-len", type=int, default=16)
+    parser.add_argument("--horizon", type=int, default=340)
+    parser.add_argument("--total-steps", type=int, default=1_200_000)
+    parser.add_argument("--rotate-every-updates", type=int, default=2)
+    parser.add_argument("--w-normal-1x1", type=float, default=0.32)
+    parser.add_argument("--w-normal-large", type=float, default=0.28)
+    parser.add_argument("--w-boss", type=float, default=0.16)
+    parser.add_argument("--w-miniboss", type=float, default=0.12)
+    parser.add_argument("--w-cleared", type=float, default=0.12)
+    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--lr-final", type=float, default=3e-5)
+    parser.add_argument("--ent-coef", type=float, default=0.015)
+    parser.add_argument("--ent-coef-final", type=float, default=0.004)
+    parser.add_argument("--aux-aim-coef", type=float, default=0.20)
+    parser.add_argument("--aux-nav-coef", type=float, default=0.25)
+    parser.add_argument("--ppo-epochs", type=int, default=4)
+    parser.add_argument("--minibatch-chunks", type=int, default=32)
+    parser.add_argument("--hidden-dim", type=int, default=256)
+    parser.add_argument("--port", type=int, default=28620)
+    parser.add_argument("--seed", type=int, default=103)
+    parser.add_argument("--device", type=str, default="cuda")
+    parser.add_argument("--log-interval", type=int, default=5)
+    parser.add_argument("--save-interval", type=int, default=25)
+    args = parser.parse_args()
+
+    full_catalog = RoomCatalog.load(args.catalog)
+    train_catalog = full_catalog.filter_split("train")
+    print(f"[train_m3] Loaded train catalog: {train_catalog.summary()}", flush=True)
+
+    init_from = args.init_from if (args.init_from and args.init_from.lower() != "none" and not args.resume) else None
+    cfg = M3PPOConfig(
+        num_envs=args.num_envs,
+        rollout_steps=args.rollout_steps,
+        chunk_len=args.chunk_len,
+        horizon=args.horizon,
+        total_env_steps=args.total_steps,
+        rotate_every_updates=args.rotate_every_updates,
+        category_weights={
+            "normal_1x1": args.w_normal_1x1,
+            "normal_large": args.w_normal_large,
+            "boss": args.w_boss,
+            "miniboss": args.w_miniboss,
+            "cleared_obstacle": args.w_cleared,
+        },
+        lr=args.lr,
+        lr_final=args.lr_final,
+        ent_coef=args.ent_coef,
+        ent_coef_final=args.ent_coef_final,
+        aux_aim_coef=args.aux_aim_coef,
+        aux_nav_coef=args.aux_nav_coef,
+        ppo_epochs=args.ppo_epochs,
+        minibatch_chunks=args.minibatch_chunks,
+        hidden_dim=args.hidden_dim,
+        port=args.port,
+        seed=args.seed,
+        device=args.device,
+        log_interval=args.log_interval,
+        save_interval=args.save_interval,
+    )
+    summary = train_m3_ppo(
+        train_catalog=train_catalog,
+        run_dir=Path(args.run_dir),
+        cfg=cfg,
+        init_from=init_from,
+        resume_from=args.resume,
+    )
+    print(json.dumps(summary, indent=2, ensure_ascii=False), flush=True)
+
+
+if __name__ == "__main__":
+    main()

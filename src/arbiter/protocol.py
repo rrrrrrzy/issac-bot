@@ -22,6 +22,13 @@ class GoalKind(str, Enum):
     HOLD = "hold"
 
 
+class CombatStyle(str, Enum):
+    """Tactical risk/speed profile selectable by L2 macro layer or external caller."""
+
+    STEADY = "steady"
+    SPEEDRUN = "speedrun"
+
+
 def _check_head(name: str, value: int, limit: int) -> int:
     if isinstance(value, bool):
         value = int(value)
@@ -96,10 +103,13 @@ class GoalIntent:
     target: Tuple[int, int] | None = None
     timeout_frames: int | None = 180
     id: str = ""
+    style: CombatStyle = CombatStyle.STEADY
 
     def __post_init__(self) -> None:
         if not isinstance(self.kind, GoalKind):
             object.__setattr__(self, "kind", GoalKind(self.kind))
+        if not isinstance(self.style, CombatStyle):
+            object.__setattr__(self, "style", CombatStyle(self.style))
         if self.kind in (GoalKind.GOTO_CELL, GoalKind.GOTO_DOOR):
             if self.target is None or len(self.target) != 2:
                 raise ValueError(f"goal kind {self.kind.value!r} requires target=[col, row]")
@@ -132,6 +142,8 @@ class GoalIntent:
             "target": list(self.target) if self.target is not None else None,
             "timeout_frames": self.timeout_frames,
         }
+        if self.style != CombatStyle.STEADY:
+            out["style"] = self.style.value
         if self.id:
             out["id"] = self.id
         return out
@@ -238,6 +250,7 @@ def parse_intent(data: Mapping[str, Any] | Intent) -> Intent:
             target=target,
             timeout_frames=data.get("timeout_frames", 180),
             id=str(data.get("id", "")),
+            style=CombatStyle(data.get("style", CombatStyle.STEADY.value)),
         )
     if kind == "mask":
         return MaskIntent(

@@ -9,10 +9,11 @@ from isaac_bridge import schema_v3 as V3
 from arbiter import Arbiter, ArbiterConfig, ArbiterMode, MacroAction, decode_obs
 from combat.anchors import AnchorPool, RoomAnchor, classify_tier
 from combat.obs_encoder import (
+    CANVAS_CHANNELS,
+    CANVAS_H,
+    CANVAS_W,
     ENTITY_NUM_DIM,
     GOAL_DIM,
-    LOCAL_CHANNELS,
-    LOCAL_SIDE,
     MAX_ENTITIES,
     PLAYER_DIM,
     PREV_ACTION_DIM,
@@ -43,10 +44,12 @@ def test_rollout_buffer_gae_and_ppo_update_step(tmp_path: Path):
     for step in range(cfg.rollout_steps):
         obs_b = {
             "player": rng.standard_normal((2, PLAYER_DIM)).astype(np.float32),
-            "local": rng.standard_normal((2, LOCAL_CHANNELS, LOCAL_SIDE, LOCAL_SIDE)).astype(np.float32),
+            "canvas": rng.standard_normal((2, CANVAS_CHANNELS, CANVAS_H, CANVAS_W)).astype(np.float32),
             "entities": rng.standard_normal((2, MAX_ENTITIES, ENTITY_NUM_DIM)).astype(np.float32),
             "entity_type": rng.integers(0, 16, size=(2, MAX_ENTITIES), dtype=np.int64),
+            "entity_variant": rng.integers(0, 8, size=(2, MAX_ENTITIES), dtype=np.int64),
             "entity_kind": rng.integers(0, 8, size=(2, MAX_ENTITIES), dtype=np.int64),
+            "entity_anim": rng.integers(0, 32, size=(2, MAX_ENTITIES), dtype=np.int64),
             "entity_mask": np.zeros((2, MAX_ENTITIES), dtype=bool),
             "prev_action": np.zeros((2, PREV_ACTION_DIM), dtype=np.float32),
             "goal": np.zeros((2, GOAL_DIM), dtype=np.float32),
@@ -95,8 +98,6 @@ def test_rl_combat_policy_adapter_integrates_with_m1_arbiter():
     gw, gh = 15, 9
     canvas = np.zeros((V3.CANVAS_H, V3.CANVAS_W, V3.ROOM_WORDS), dtype=np.float32)
     canvas[1 : gh - 1, 1 : gw - 1, 0] = 1.0
-    local = np.zeros((1, LOCAL_SIDE, LOCAL_SIDE, V3.ROOM_WORDS), dtype=np.float32)
-    local[0, :, :, 0] = 1.0
     minimap = np.zeros((V3.MAP_SIDE * V3.MAP_SIDE,), dtype=np.float32)
     minimap[85] = float(1 | (1 << 1) | (0 << 2) | (1 << 3) | (1 << 4))  # shown, visited, not clear, current
     P = np.zeros((1, V3.PF), dtype=np.float32)
@@ -111,7 +112,7 @@ def test_rl_combat_policy_adapter_integrates_with_m1_arbiter():
     E[0, V3.col(V3.E_COLS, "kind")] = V3.ENTITY_KIND["npc"]
     E[0, V3.col(V3.E_COLS, "npc_flags")] = 1 | 2 | 8
 
-    frame = {"canvas": canvas, "minimap": minimap, "local": local, "P": P, "E": E}
+    frame = {"canvas": canvas, "minimap": minimap, "P": P, "E": E}
     snap = decode_obs(frame)
     arb.reset(snap, frame=0)
 

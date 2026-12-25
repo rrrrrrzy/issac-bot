@@ -17,10 +17,11 @@ from isaac_bridge.schema_v3 import action_code
 
 from .anchors import AnchorPool, RoomAnchor
 from .obs_encoder import (
+    CANVAS_CHANNELS,
+    CANVAS_H,
+    CANVAS_W,
     ENTITY_NUM_DIM,
     GOAL_DIM,
-    LOCAL_CHANNELS,
-    LOCAL_SIDE,
     MAX_ENTITIES,
     PLAYER_DIM,
     PREV_ACTION_DIM,
@@ -84,10 +85,12 @@ class RolloutBuffer:
         self.ptr = 0
 
         self.player = np.zeros((t, n, PLAYER_DIM), dtype=np.float32)
-        self.local = np.zeros((t, n, LOCAL_CHANNELS, LOCAL_SIDE, LOCAL_SIDE), dtype=np.float32)
+        self.canvas = np.zeros((t, n, CANVAS_CHANNELS, CANVAS_H, CANVAS_W), dtype=np.float32)
         self.entities = np.zeros((t, n, MAX_ENTITIES, ENTITY_NUM_DIM), dtype=np.float32)
         self.entity_type = np.zeros((t, n, MAX_ENTITIES), dtype=np.int64)
+        self.entity_variant = np.zeros((t, n, MAX_ENTITIES), dtype=np.int64)
         self.entity_kind = np.zeros((t, n, MAX_ENTITIES), dtype=np.int64)
+        self.entity_anim = np.zeros((t, n, MAX_ENTITIES), dtype=np.int64)
         self.entity_mask = np.zeros((t, n, MAX_ENTITIES), dtype=bool)
         self.prev_action = np.zeros((t, n, PREV_ACTION_DIM), dtype=np.float32)
         self.goal = np.zeros((t, n, GOAL_DIM), dtype=np.float32)
@@ -124,10 +127,12 @@ class RolloutBuffer:
     ) -> None:
         i = self.ptr
         self.player[i] = obs_batch["player"]
-        self.local[i] = obs_batch["local"]
+        self.canvas[i] = obs_batch["canvas"]
         self.entities[i] = obs_batch["entities"]
         self.entity_type[i] = obs_batch["entity_type"]
+        self.entity_variant[i] = obs_batch["entity_variant"]
         self.entity_kind[i] = obs_batch["entity_kind"]
+        self.entity_anim[i] = obs_batch["entity_anim"]
         self.entity_mask[i] = obs_batch["entity_mask"]
         self.prev_action[i] = obs_batch["prev_action"]
         self.goal[i] = obs_batch["goal"]
@@ -179,10 +184,12 @@ def ppo_update(
 
     obs_chunks = {
         "player": _to_chunks(buf.player, torch.float32),
-        "local": _to_chunks(buf.local, torch.float32),
+        "canvas": _to_chunks(buf.canvas, torch.float32),
         "entities": _to_chunks(buf.entities, torch.float32),
         "entity_type": _to_chunks(buf.entity_type, torch.long),
+        "entity_variant": _to_chunks(buf.entity_variant, torch.long),
         "entity_kind": _to_chunks(buf.entity_kind, torch.long),
+        "entity_anim": _to_chunks(buf.entity_anim, torch.long),
         "entity_mask": _to_chunks(buf.entity_mask, torch.bool),
         "prev_action": _to_chunks(buf.prev_action, torch.float32),
         "goal": _to_chunks(buf.goal, torch.float32),
@@ -324,10 +331,12 @@ def load_policy_checkpoint(path: str | Path, device: str | torch.device = "cpu")
 def _obs_to_device(obs_np: Mapping[str, np.ndarray], device: torch.device) -> dict[str, torch.Tensor]:
     return {
         "player": torch.as_tensor(obs_np["player"], dtype=torch.float32, device=device),
-        "local": torch.as_tensor(obs_np["local"], dtype=torch.float32, device=device),
+        "canvas": torch.as_tensor(obs_np["canvas"], dtype=torch.float32, device=device),
         "entities": torch.as_tensor(obs_np["entities"], dtype=torch.float32, device=device),
         "entity_type": torch.as_tensor(obs_np["entity_type"], dtype=torch.long, device=device),
+        "entity_variant": torch.as_tensor(obs_np["entity_variant"], dtype=torch.long, device=device),
         "entity_kind": torch.as_tensor(obs_np["entity_kind"], dtype=torch.long, device=device),
+        "entity_anim": torch.as_tensor(obs_np["entity_anim"], dtype=torch.long, device=device),
         "entity_mask": torch.as_tensor(obs_np["entity_mask"], dtype=torch.bool, device=device),
         "prev_action": torch.as_tensor(obs_np["prev_action"], dtype=torch.float32, device=device),
         "goal": torch.as_tensor(obs_np["goal"], dtype=torch.float32, device=device),
