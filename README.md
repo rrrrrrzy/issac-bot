@@ -14,7 +14,8 @@
   - 方案设计（[PLAN.md](PLAN.md)）与无头离线 Steam 运维脚本（[docs/env-setup.md](docs/env-setup.md)）
   - **M0 环境验证**：AIsaac 0.2.0 离线自检 + 真机 `smoke.py` + 吞吐/延迟基准（8 进程并行 12,187 logic frames/s ≈ 406× 实时）
   - **M1 仲裁层契约**：`src/arbiter/` 四态状态机、干预协议、动作头掩码合成、JSONL + ABPS 确定性回放、20 项单测与真机多房闭环 Demo（`bash scripts/run_m1.sh`）
-- 下一步：**M2 战斗基线**（`src/combat/` 观测/动作封装、PPO 训练器与单怪/少怪课程）。
+  - **M2 战斗基线**：`src/combat/` 纯公开 `visible-v3` 编码器、Entity-Attention + 9×9 Local CNN + GRU 因子化策略（`move 9 × shoot 5`）、多进程 GPU PPO 训练器与 holdout 评测管线；60 万步初版基线在 33 个未见 holdout 战斗房达到 **81.8% 清房率**（`easy` 83.3% / 零样本 `hard` 80.0%，远超 Random 的 15.2%），并已直接接入 M1 `Arbiter` 跑通真机多房闭环与跨进程重放校验（`bash scripts/run_m2.sh`）
+- 下一步：**M3 目标条件化**（激活 `goal` 向量与目标点势能 shaping，训练 `clear / goto_cell / goto_door` 中途转向能力）或先扩充训练房池/步数进一步压低 M2 掉血率。
 
 ## 已定决策
 

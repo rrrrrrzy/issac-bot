@@ -1,0 +1,55 @@
+"""M2 combat RL package: visible-v3 encoding, factored PPO, anchor curriculum, and eval."""
+from .anchors import AnchorPool, RoomAnchor, build_anchor_pool, classify_tier
+from .obs_encoder import (
+    ENTITY_KIND_BUCKETS,
+    ENTITY_NUM_DIM,
+    ENTITY_TYPE_BUCKETS,
+    GOAL_DIM,
+    LOCAL_CHANNELS,
+    LOCAL_SIDE,
+    MAX_ENTITIES,
+    PLAYER_DIM,
+    PREV_ACTION_DIM,
+    EncodedObs,
+    encode_batch_obs,
+    encode_goal,
+    encode_obs,
+    encode_prev_action,
+    encode_v3_dict,
+)
+from .policy import CombatPolicy, MOVE_CLASSES, PolicyConfig, SHOOT_CLASSES
+from .policy_adapter import RLCombatPolicy
+from .ppo import PPOConfig, RolloutBuffer, load_policy_checkpoint, ppo_update, save_checkpoint, train_ppo
+
+__all__ = [
+    "AnchorPool",
+    "CombatPolicy",
+    "ENTITY_KIND_BUCKETS",
+    "ENTITY_NUM_DIM",
+    "ENTITY_TYPE_BUCKETS",
+    "EncodedObs",
+    "GOAL_DIM",
+    "LOCAL_CHANNELS",
+    "LOCAL_SIDE",
+    "MAX_ENTITIES",
+    "MOVE_CLASSES",
+    "PLAYER_DIM",
+    "PPOConfig",
+    "PREV_ACTION_DIM",
+    "PolicyConfig",
+    "RLCombatPolicy",
+    "RoomAnchor",
+    "RolloutBuffer",
+    "SHOOT_CLASSES",
+    "build_anchor_pool",
+    "classify_tier",
+    "encode_batch_obs",
+    "encode_goal",
+    "encode_obs",
+    "encode_prev_action",
+    "encode_v3_dict",
+    "load_policy_checkpoint",
+    "ppo_update",
+    "save_checkpoint",
+    "train_ppo",
+]

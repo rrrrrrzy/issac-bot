@@ -61,14 +61,14 @@ fi
 
 if [ ! -x "$VENV_DIR/bin/python" ]; then
   echo "[ensure_env] 创建持久化 Python 3.12 虚拟环境: $VENV_DIR"
-  uv venv --python /usr/bin/python3.12 "$VENV_DIR"
+  uv venv --system-site-packages --python /usr/bin/python3.12 "$VENV_DIR"
 fi
 
-if ! "$VENV_DIR/bin/python" -c "import isaac_bridge" >/dev/null 2>&1; then
-  echo "[ensure_env] 安装 AIsaac SDK 0.2.0 (isaacrl-abp)..."
-  UV_LINK_MODE=copy uv pip install --python "$VENV_DIR/bin/python" "$REPO_ROOT/vendor/AIsaac/sdk"
+if ! "$VENV_DIR/bin/python" -c "import isaac_bridge, pytest" >/dev/null 2>&1; then
+  echo "[ensure_env] 安装 AIsaac SDK 0.2.0 (isaacrl-abp) 与 pytest..."
+  UV_LINK_MODE=copy uv pip install --python "$VENV_DIR/bin/python" "$REPO_ROOT/vendor/AIsaac/sdk" pytest
 else
-  echo "[ensure_env] AIsaac SDK 0.2.0 已安装。"
+  echo "[ensure_env] AIsaac SDK 0.2.0 与 pytest 已安装。"
 fi
 
 mkdir -p "$STEAMCMD_DIR" "$STEAM_HOME"
