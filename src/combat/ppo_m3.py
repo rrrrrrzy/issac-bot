@@ -51,13 +51,61 @@ def _default_category_weights() -> dict[str, float]:
     }
 
 
+def parse_boss_hp_curriculum(spec: str | None) -> tuple[tuple[float, float], ...]:
+    """Parse a stepped Boss/Miniboss HP curriculum string.
+
+    Examples:
+      "1.0"                          -> ((0.0, 1.0),)
+      "0.0:0.25,0.25:0.55,0.55:1.0"  -> ((0.0, 0.25), (0.25, 0.55), (0.55, 1.0))
+    Each entry is `<start_progress>:<hp_fraction>` with `hp_fraction` in [0.05, 1.0].
+    """
+    if spec is None or not str(spec).strip():
+        return ((0.0, 1.0),)
+    raw = str(spec).strip()
+    if ":" not in raw and "," not in raw:
+        val = float(np.clip(float(raw), 0.05, 1.0))
+        return ((0.0, val),)
+    stages: list[tuple[float, float]] = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if ":" not in part:
+            raise ValueError(f"Invalid curriculum stage {part!r}; expected '<progress>:<hp_fraction>'")
+        p_str, f_str = part.split(":", 1)
+        prog = float(np.clip(float(p_str.strip()), 0.0, 1.0))
+        frac = float(np.clip(float(f_str.strip()), 0.05, 1.0))
+        stages.append((prog, frac))
+    if not stages:
+        return ((0.0, 1.0),)
+    stages.sort(key=lambda x: x[0])
+    return tuple(stages)
+
+
+def scheduled_boss_hp_fraction(
+    progress: float,
+    schedule: Sequence[tuple[float, float]],
+) -> float:
+    """Return the active Boss/Miniboss HP fraction for normalized training `progress` in [0, 1]."""
+    if not schedule:
+        return 1.0
+    p = float(np.clip(progress, 0.0, 1.0))
+    active = float(schedule[0][1])
+    for threshold, frac in schedule:
+        if p + 1e-9 >= float(threshold):
+            active = float(frac)
+        else:
+            break
+    return float(np.clip(active, 0.05, 1.0))
+
+
 @dataclass
 class M3PPOConfig:
     # Environment & rollout
     num_envs: int = 16
     rollout_steps: int = 128
     chunk_len: int = 16
-    horizon: int = 340
+    horizon: int = 420
     total_env_steps: int = 1_200_000
     rotate_every_updates: int = 2
     port: int = 28620
@@ -65,6 +113,9 @@ class M3PPOConfig:
 
     # Real room category sampling weights
     category_weights: dict[str, float] = field(default_factory=_default_category_weights)
+
+    # Stepped Boss/Miniboss HP curriculum: tuple of (start_progress_frac, boss_hp_fraction)
+    boss_hp_curriculum: tuple[tuple[float, float], ...] = ((0.0, 1.0),)
 
     # PPO optimization
     lr: float = 3e-4
@@ -508,12 +559,15 @@ def train_m3_ppo(
 
     n = cfg.num_envs
     buf = M3RolloutBuffer(cfg.rollout_steps, n, cfg.hidden_dim)
+    start_steps = global_steps
     steps_per_update = n * cfg.rollout_steps
     total_updates = max(1, (cfg.total_env_steps - global_steps + steps_per_update - 1) // steps_per_update)
 
     trackers = [GoalEpisodeTracker(cfg.goal_cfg) for _ in range(n)]
     slot_categories: list[str] = ["normal_1x1"] * n
 
+    clear_1x1_win: deque[float] = deque(maxlen=150)
+    clear_large_win: deque[float] = deque(maxlen=150)
     clear_norm_win: deque[float] = deque(maxlen=150)
     clear_boss_win: deque[float] = deque(maxlen=100)
     clear_mini_win: deque[float] = deque(maxlen=100)
@@ -537,12 +591,17 @@ def train_m3_ppo(
     active_styles: list[CombatStyle] = [CombatStyle.STEADY] * n
     nav_labels = np.full(n, -1, dtype=np.int64)
 
-    def build_goto_starts() -> list[dict[str, Any]]:
+    final_boss_hp = scheduled_boss_hp_fraction(1.0, cfg.boss_hp_curriculum)
+    active_boss_hp = scheduled_boss_hp_fraction(0.0, cfg.boss_hp_curriculum)
+
+    def build_goto_starts(boss_hp_frac: float) -> list[dict[str, Any]]:
         starts: list[dict[str, Any]] = []
         for i in range(n):
             spec, cleared_flag = train_catalog.sample_weighted(rng, cfg.category_weights)
-            slot_categories[i] = "cleared_obstacle" if cleared_flag else spec.category
+            cat = "cleared_obstacle" if cleared_flag else spec.category
+            slot_categories[i] = cat
             rseed = int(rng.integers(1, 2**31 - 1))
+            eff_boss_hp = float(boss_hp_frac) if cat in ("boss", "miniboss") else 1.0
             starts.append(
                 {
                     "goto": {
@@ -550,6 +609,7 @@ def train_m3_ppo(
                         "seed": rseed,
                         "cleared": cleared_flag,
                         "player_hp": 6,
+                        "boss_hp_fraction": eff_boss_hp,
                     },
                     "park": True,
                 }
@@ -569,7 +629,7 @@ def train_m3_ppo(
         copy=False,
         slot_cls=GotoRoomSlot,
     ) as vec:
-        vec_obs, _ = vec.reset(options={"starts": build_goto_starts()})
+        vec_obs, _ = vec.reset(options={"starts": build_goto_starts(active_boss_hp)})
         raw_dicts, snaps = unpack_batch_snapshots(vec_obs)
         for i in range(n):
             g_i, st_i, nav_i = trackers[i].reset(snaps[i], rng, room_category=slot_categories[i])
@@ -581,18 +641,36 @@ def train_m3_ppo(
 
         last_metrics: dict[str, Any] = {}
         for u in range(start_update + 1, start_update + total_updates + 1):
-            frac = min(1.0, global_steps / max(1, cfg.total_env_steps))
-            cur_lr = cfg.lr + (cfg.lr_final - cfg.lr) * frac
-            cur_ent = cfg.ent_coef + (cfg.ent_coef_final - cfg.ent_coef) * frac
+            run_frac = min(1.0, (global_steps - start_steps) / max(1, cfg.total_env_steps - start_steps))
+            cur_lr = cfg.lr + (cfg.lr_final - cfg.lr) * run_frac
+            cur_ent = cfg.ent_coef + (cfg.ent_coef_final - cfg.ent_coef) * run_frac
             for pg in optimizer.param_groups:
                 pg["lr"] = cur_lr
 
-            if (
-                u > start_update + 1
-                and cfg.rotate_every_updates > 0
-                and (u - start_update - 1) % cfg.rotate_every_updates == 0
-            ):
-                vec_obs, _ = vec.reset(options={"starts": build_goto_starts()})
+            next_boss_hp = scheduled_boss_hp_fraction(run_frac, cfg.boss_hp_curriculum)
+            curriculum_advanced = abs(next_boss_hp - active_boss_hp) > 1e-4
+            if curriculum_advanced:
+                print(
+                    f"[m3_ppo] Curriculum stage advanced: boss_hp_fraction {active_boss_hp:.2f} -> {next_boss_hp:.2f} "
+                    f"at step {global_steps} (progress={run_frac*100:.1f}%)",
+                    flush=True,
+                )
+                active_boss_hp = next_boss_hp
+                clear_boss_win.clear()
+                clear_mini_win.clear()
+                if active_boss_hp >= final_boss_hp - 1e-4:
+                    best_score = -1e9
+
+            need_rotate = (
+                curriculum_advanced
+                or (
+                    u > start_update + 1
+                    and cfg.rotate_every_updates > 0
+                    and (u - start_update - 1) % cfg.rotate_every_updates == 0
+                )
+            )
+            if need_rotate:
+                vec_obs, _ = vec.reset(options={"starts": build_goto_starts(active_boss_hp)})
                 raw_dicts, snaps = unpack_batch_snapshots(vec_obs)
                 cur_ep_ret[:] = 0.0
                 cur_ep_len[:] = 0
@@ -667,6 +745,10 @@ def train_m3_ppo(
                                 clear_mini_win.append(ok)
                             else:
                                 clear_norm_win.append(ok)
+                                if cat == "normal_large":
+                                    clear_large_win.append(ok)
+                                else:
+                                    clear_1x1_win.append(ok)
                             if res.goal_outcome == "success":
                                 if res.completed_style == CombatStyle.SPEEDRUN:
                                     spd_clear_steps.append(res.completed_steps)
@@ -748,6 +830,8 @@ def train_m3_ppo(
             t_upd = time.perf_counter() - t_upd0
 
             wall_s = time.perf_counter() - t_wall0
+            r_1x1 = float(np.mean(clear_1x1_win)) if clear_1x1_win else 0.0
+            r_large = float(np.mean(clear_large_win)) if clear_large_win else 0.0
             r_norm = float(np.mean(clear_norm_win)) if clear_norm_win else 0.0
             r_boss = float(np.mean(clear_boss_win)) if clear_boss_win else 0.0
             r_mini = float(np.mean(clear_mini_win)) if clear_mini_win else 0.0
@@ -755,11 +839,12 @@ def train_m3_ppo(
             r_hold = float(np.mean(hold_win)) if hold_win else 0.0
             mean_hurt = float(np.mean(ep_hurts)) if ep_hurts else 0.0
             composite = (
-                0.30 * r_norm
-                + 0.20 * r_boss
+                0.18 * r_1x1
+                + 0.17 * r_large
+                + 0.22 * r_boss
                 + 0.15 * r_mini
-                + 0.25 * r_cell
-                + 0.10 * r_hold
+                + 0.20 * r_cell
+                + 0.08 * r_hold
                 - 0.04 * mean_hurt
             )
 
@@ -772,6 +857,9 @@ def train_m3_ppo(
                 "update_s": round(t_upd, 3),
                 "lr": round(cur_lr, 6),
                 "ent_coef": round(cur_ent, 5),
+                "boss_hp_fraction": round(active_boss_hp, 3),
+                "clear_1x1_rate": round(r_1x1, 4),
+                "clear_large_rate": round(r_large, 4),
                 "clear_norm_rate": round(r_norm, 4),
                 "clear_boss_rate": round(r_boss, 4),
                 "clear_mini_rate": round(r_mini, 4),
@@ -795,7 +883,8 @@ def train_m3_ppo(
             if u % cfg.log_interval == 0 or u == start_update + total_updates:
                 print(
                     f"[m3 u={u:4d} steps={global_steps:7d}] sps={metrics['env_sps']:5.1f} "
-                    f"clr={r_norm*100:4.1f}% boss={r_boss*100:4.1f}% mini={r_mini*100:4.1f}% "
+                    f"bhp={active_boss_hp:.2f} "
+                    f"c1={r_1x1*100:4.1f}% cL={r_large*100:4.1f}% boss={r_boss*100:4.1f}% mini={r_mini*100:4.1f}% "
                     f"cell={r_cell*100:4.1f}% hold={r_hold*100:4.1f}% "
                     f"std(len={metrics['steady_clear_steps']:4.1f},h={metrics['steady_clear_hurt']:.2f}) "
                     f"spd(len={metrics['speedrun_clear_steps']:4.1f},h={metrics['speedrun_clear_hurt']:.2f}) "
@@ -804,10 +893,13 @@ def train_m3_ppo(
                     flush=True,
                 )
 
+            at_final_curriculum = active_boss_hp >= final_boss_hp - 1e-4
             ready_for_best = (
-                len(clear_norm_win) >= 25
+                at_final_curriculum
+                and len(clear_norm_win) >= 25
                 and len(goto_cell_win) >= 25
-                and (cfg.category_weights.get("boss", 0.0) <= 0 or len(clear_boss_win) >= 10)
+                and (cfg.category_weights.get("boss", 0.0) <= 0 or len(clear_boss_win) >= 15)
+                and (cfg.category_weights.get("miniboss", 0.0) <= 0 or len(clear_mini_win) >= 10)
             )
             if ready_for_best and composite >= best_score:
                 best_score = composite

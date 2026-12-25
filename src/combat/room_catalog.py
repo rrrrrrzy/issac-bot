@@ -331,6 +331,7 @@ class GotoRoomSlot(_Slot):
         base_seed = int(spec.get("seed", 1000)) & 0x7FFFFFFF
         cleared = bool(spec.get("cleared", False))
         player_hp = int(spec.get("player_hp", 6))
+        boss_hp_fraction = float(np.clip(float(spec.get("boss_hp_fraction", 1.0)), 0.05, 1.0))
 
         # Periodically restart run so debug level memory stays lean
         self._goto_loads += 1
@@ -383,7 +384,7 @@ class GotoRoomSlot(_Slot):
                     ROOM_LUA.format(
                         player_hp=min(player_hp, 6),
                         soul=max(0, player_hp - 6),
-                        boss_hp_fraction=1.0,
+                        boss_hp_fraction=boss_hp_fraction,
                         stats="",
                         rng_seed=cur_seed,
                         bombs=1,

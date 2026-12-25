@@ -6,7 +6,7 @@ import argparse
 import json
 from pathlib import Path
 
-from combat.ppo_m3 import M3PPOConfig, train_m3_ppo
+from combat.ppo_m3 import M3PPOConfig, parse_boss_hp_curriculum, train_m3_ppo
 from combat.room_catalog import RoomCatalog
 
 
@@ -19,9 +19,15 @@ def main() -> None:
     parser.add_argument("--num-envs", type=int, default=16)
     parser.add_argument("--rollout-steps", type=int, default=128)
     parser.add_argument("--chunk-len", type=int, default=16)
-    parser.add_argument("--horizon", type=int, default=340)
+    parser.add_argument("--horizon", type=int, default=420)
     parser.add_argument("--total-steps", type=int, default=1_200_000)
     parser.add_argument("--rotate-every-updates", type=int, default=2)
+    parser.add_argument(
+        "--boss-hp-curriculum",
+        type=str,
+        default="0.0:1.0",
+        help="Stepped Boss/Miniboss HP curriculum, e.g. '0.0:0.25,0.25:0.55,0.55:1.0'",
+    )
     parser.add_argument("--w-normal-1x1", type=float, default=0.32)
     parser.add_argument("--w-normal-large", type=float, default=0.28)
     parser.add_argument("--w-boss", type=float, default=0.16)
@@ -62,6 +68,7 @@ def main() -> None:
             "miniboss": args.w_miniboss,
             "cleared_obstacle": args.w_cleared,
         },
+        boss_hp_curriculum=parse_boss_hp_curriculum(args.boss_hp_curriculum),
         lr=args.lr,
         lr_final=args.lr_final,
         ent_coef=args.ent_coef,

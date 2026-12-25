@@ -27,7 +27,14 @@ from combat.obs_encoder import (
 )
 from combat.policy import CombatPolicy, PolicyConfig
 from combat.ppo import PPOConfig, save_checkpoint
-from combat.ppo_m3 import M3PPOConfig, M3RolloutBuffer, load_warmstart_weights, ppo_update_m3
+from combat.ppo_m3 import (
+    M3PPOConfig,
+    M3RolloutBuffer,
+    load_warmstart_weights,
+    parse_boss_hp_curriculum,
+    ppo_update_m3,
+    scheduled_boss_hp_fraction,
+)
 from combat.room_catalog import RoomCatalog, RoomSpec
 
 
@@ -315,3 +322,27 @@ def test_speedrun_vs_steady_clear_rewards_and_goal_encoding():
     r_fc = t_spd_fc.step(s_fight, s_clear, 1.0, False, False, {"events": 1}, rng)
     assert r_fc.episode_done and r_fc.goal_outcome == "success"
     assert r_fc.reward > 1.0 + cfg.speedrun_fast_clear_bonus * 0.90
+
+
+def test_boss_hp_curriculum_schedule_and_boss_goal_tuning():
+    sched = parse_boss_hp_curriculum("0.0:0.25, 0.25:0.55, 0.55:1.0")
+    assert sched == ((0.0, 0.25), (0.25, 0.55), (0.55, 1.0))
+    assert scheduled_boss_hp_fraction(0.0, sched) == 0.25
+    assert scheduled_boss_hp_fraction(0.24, sched) == 0.25
+    assert scheduled_boss_hp_fraction(0.25, sched) == 0.55
+    assert scheduled_boss_hp_fraction(0.54, sched) == 0.55
+    assert scheduled_boss_hp_fraction(0.55, sched) == 1.0
+    assert scheduled_boss_hp_fraction(1.0, sched) == 1.0
+    assert parse_boss_hp_curriculum("1.0") == ((0.0, 1.0),)
+
+    # Boss rooms sample CLEAR at elevated boss_p_clear and use boss_clear_horizon
+    rng = np.random.default_rng(123)
+    cfg = GoalRewardConfig(boss_p_clear=1.0, boss_p_goto_cell=0.0, boss_p_hold=0.0, p_mid_segment_switch=0.0)
+    s_boss = _make_snapshot(px_cell=(5, 4), room_clear=False)
+    tracker = GoalEpisodeTracker(cfg)
+    tracker.reset(s_boss, rng, room_category="boss")
+    assert tracker.logical_kind == GoalKind.CLEAR
+    tracker.segment_steps = cfg.clear_horizon
+    tracker.episode_steps = cfg.clear_horizon
+    r = tracker.step(s_boss, s_boss, -0.002, False, False, {"events": 0}, rng, episode_horizon=cfg.boss_clear_horizon)
+    assert not r.episode_done  # boss_clear_horizon (420) > clear_horizon (240)

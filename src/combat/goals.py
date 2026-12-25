@@ -202,10 +202,16 @@ def sample_reachable_cell(
 class GoalRewardConfig:
     """Hyperparameters for M3 multi-goal sampling (clear / goto_cell / hold) and mid-episode switching."""
 
-    # Goal sampling weights in combat / boss / miniboss rooms
+    # Goal sampling weights in normal combat rooms
     combat_p_clear: float = 0.55
     combat_p_goto_cell: float = 0.30
     combat_p_hold: float = 0.15
+
+    # Goal sampling weights in Boss / Miniboss rooms (prioritize full kills while keeping maneuvering)
+    boss_p_clear: float = 0.75
+    boss_p_goto_cell: float = 0.15
+    boss_p_hold: float = 0.10
+    boss_clear_mid_switch_prob: float = 0.12
 
     # Goal sampling weights in cleared obstacle rooms (full-room long-range nav)
     cleared_p_goto_cell: float = 0.85
@@ -223,7 +229,8 @@ class GoalRewardConfig:
     hold_min_steps: int = 24
     hold_max_steps: int = 40
     clear_horizon: int = 240
-    boss_clear_horizon: int = 340
+    large_clear_horizon: int = 300
+    boss_clear_horizon: int = 420
 
     # Arrival & hold tolerances (pixels)
     cell_arrival_px: float = 20.0
@@ -249,7 +256,7 @@ class GoalRewardConfig:
     speedrun_boss_step_penalty: float = 0.005
     speedrun_fast_clear_bonus: float = 0.80
     speedrun_fast_ref_steps: int = 120
-    speedrun_boss_fast_ref_steps: int = 260
+    speedrun_boss_fast_ref_steps: int = 320
     # Steady: light step penalty + heavy hurt penalty + zero-damage clear bonus
     steady_clear_step_penalty: float = 0.001
     steady_extra_hurt_penalty: float = 0.60
@@ -315,7 +322,10 @@ class GoalEpisodeTracker:
         c = self.cfg
         if snapshot.in_combat:
             kinds = [GoalKind.CLEAR, GoalKind.GOTO_CELL, GoalKind.HOLD]
-            weights = np.array([c.combat_p_clear, c.combat_p_goto_cell, c.combat_p_hold], dtype=np.float64)
+            if self.room_category in ("boss", "miniboss"):
+                weights = np.array([c.boss_p_clear, c.boss_p_goto_cell, c.boss_p_hold], dtype=np.float64)
+            else:
+                weights = np.array([c.combat_p_clear, c.combat_p_goto_cell, c.combat_p_hold], dtype=np.float64)
         else:
             kinds = [GoalKind.GOTO_CELL, GoalKind.HOLD]
             weights = np.array([c.cleared_p_goto_cell, c.cleared_p_hold], dtype=np.float64)
@@ -428,7 +438,10 @@ class GoalEpisodeTracker:
         if not allow or self.segments_started >= self.cfg.max_segments_per_episode:
             self.planned_switch_step = None
             return
-        if float(rng.random()) < self.cfg.p_mid_segment_switch:
+        sw_prob = self.cfg.p_mid_segment_switch
+        if self.logical_kind == GoalKind.CLEAR and self.room_category in ("boss", "miniboss"):
+            sw_prob = min(sw_prob, self.cfg.boss_clear_mid_switch_prob)
+        if float(rng.random()) < sw_prob:
             lo = self.cfg.mid_switch_min_step
             hi = self.cfg.mid_switch_max_step
             if self.logical_kind == GoalKind.HOLD:
@@ -588,7 +601,12 @@ class GoalEpisodeTracker:
                     hurt_delta=hurt_delta,
                 )
 
-            clear_lim = c.boss_clear_horizon if is_boss_cat else c.clear_horizon
+            if is_boss_cat:
+                clear_lim = c.boss_clear_horizon
+            elif self.room_category == "normal_large":
+                clear_lim = c.large_clear_horizon
+            else:
+                clear_lim = c.clear_horizon
             if self.segment_steps >= clear_lim or self.episode_steps >= episode_horizon or env_trunc:
                 return GoalStepResult(
                     reward=reward,
