@@ -308,7 +308,7 @@ def test_speedrun_vs_steady_clear_rewards_and_goal_encoding():
     # 2) Steady penalizes taking damage more heavily than Speedrun
     r_spd_hurt = t_spd.step(s_fight, s_hurt, -0.752, False, False, {"events": 0}, rng)
     r_std_hurt = t_std.step(s_fight, s_hurt, -0.752, False, False, {"events": 0}, rng)
-    assert r_std_hurt.reward < r_spd_hurt.reward - 0.50
+    assert r_std_hurt.reward < r_spd_hurt.reward - 0.25
 
     # 3) Zero-hit clear awards steady_no_hit_clear_bonus; fast clear awards speedrun_fast_clear_bonus
     t_std_nh = GoalEpisodeTracker(cfg)
@@ -346,3 +346,17 @@ def test_boss_hp_curriculum_schedule_and_boss_goal_tuning():
     tracker.episode_steps = cfg.clear_horizon
     r = tracker.step(s_boss, s_boss, -0.002, False, False, {"events": 0}, rng, episode_horizon=cfg.boss_clear_horizon)
     assert not r.episode_done  # boss_clear_horizon (420) > clear_horizon (240)
+
+    # CLEAR timeout applies explicit clear_timeout_penalty, and boss clear awards boss_clear_bonus
+    tracker.segment_steps = cfg.boss_clear_horizon - 1
+    tracker.episode_steps = cfg.boss_clear_horizon - 1
+    r_to = tracker.step(s_boss, s_boss, -0.002, False, False, {"events": 0}, rng, episode_horizon=cfg.boss_clear_horizon)
+    assert r_to.episode_done and r_to.goal_outcome == "timeout"
+    assert r_to.reward <= -cfg.clear_timeout_penalty
+
+    s_boss_clear = _make_snapshot(px_cell=(5, 4), room_clear=True)
+    t_bwin = GoalEpisodeTracker(cfg)
+    t_bwin.reset(s_boss, rng, forced_kind=GoalKind.CLEAR, forced_style=CombatStyle.STEADY, room_category="boss")
+    r_win = t_bwin.step(s_boss, s_boss_clear, 1.0, False, False, {"events": 1}, rng, episode_horizon=cfg.boss_clear_horizon)
+    assert r_win.episode_done and r_win.goal_outcome == "success"
+    assert r_win.reward >= 1.0 + cfg.boss_clear_bonus + cfg.steady_no_hit_clear_bonus - 0.01

@@ -68,9 +68,9 @@ def main() -> None:
     port_cursor = args.port
     for tag, subset, hor in [
         ("clear_normal_1x1", norm_1x1, 240),
-        ("clear_normal_large", norm_large, 280),
-        ("clear_boss", bosses, 340),
-        ("clear_miniboss", minibosses, 340),
+        ("clear_normal_large", norm_large, 300),
+        ("clear_boss", bosses, 420),
+        ("clear_miniboss", minibosses, 420),
     ]:
         report[tag] = {}
         for st in (CombatStyle.STEADY, CombatStyle.SPEEDRUN):

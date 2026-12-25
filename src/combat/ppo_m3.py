@@ -114,6 +114,10 @@ class M3PPOConfig:
     # Real room category sampling weights
     category_weights: dict[str, float] = field(default_factory=_default_category_weights)
 
+    # Non-truncating slot rotation: protect in-flight long fights (Boss/Miniboss/Large) until finished
+    max_episodes_per_room: int = 3
+    protect_fight_min_steps: int = 30
+
     # Stepped Boss/Miniboss HP curriculum: tuple of (start_progress_frac, boss_hp_fraction)
     boss_hp_curriculum: tuple[tuple[float, float], ...] = ((0.0, 1.0),)
 
@@ -565,6 +569,9 @@ def train_m3_ppo(
 
     trackers = [GoalEpisodeTracker(cfg.goal_cfg) for _ in range(n)]
     slot_categories: list[str] = ["normal_1x1"] * n
+    slot_completed_eps = np.zeros(n, dtype=np.int64)
+    slot_recorded_clear = np.zeros(n, dtype=bool)
+    slot_boss_hp = np.ones(n, dtype=np.float32)
 
     clear_1x1_win: deque[float] = deque(maxlen=150)
     clear_large_win: deque[float] = deque(maxlen=150)
@@ -594,27 +601,57 @@ def train_m3_ppo(
     final_boss_hp = scheduled_boss_hp_fraction(1.0, cfg.boss_hp_curriculum)
     active_boss_hp = scheduled_boss_hp_fraction(0.0, cfg.boss_hp_curriculum)
 
-    def build_goto_starts(boss_hp_frac: float) -> list[dict[str, Any]]:
+    def _sample_slot_start(i: int, boss_hp_frac: float) -> dict[str, Any]:
+        spec, cleared_flag = train_catalog.sample_weighted(rng, cfg.category_weights)
+        cat = "cleared_obstacle" if cleared_flag else spec.category
+        slot_categories[i] = cat
+        slot_completed_eps[i] = 0
+        slot_recorded_clear[i] = False
+        eff_boss_hp = float(boss_hp_frac) if cat in ("boss", "miniboss") else 1.0
+        slot_boss_hp[i] = eff_boss_hp
+        rseed = int(rng.integers(1, 2**31 - 1))
+        return {
+            "goto": {
+                "command": spec.command,
+                "seed": rseed,
+                "cleared": cleared_flag,
+                "player_hp": 6,
+                "boss_hp_fraction": eff_boss_hp,
+            },
+            "park": True,
+        }
+
+    def build_goto_starts(boss_hp_frac: float, mask: np.ndarray | None = None) -> list[dict[str, Any]]:
         starts: list[dict[str, Any]] = []
         for i in range(n):
-            spec, cleared_flag = train_catalog.sample_weighted(rng, cfg.category_weights)
-            cat = "cleared_obstacle" if cleared_flag else spec.category
-            slot_categories[i] = cat
-            rseed = int(rng.integers(1, 2**31 - 1))
-            eff_boss_hp = float(boss_hp_frac) if cat in ("boss", "miniboss") else 1.0
-            starts.append(
-                {
-                    "goto": {
-                        "command": spec.command,
-                        "seed": rseed,
-                        "cleared": cleared_flag,
-                        "player_hp": 6,
-                        "boss_hp_fraction": eff_boss_hp,
-                    },
-                    "park": True,
-                }
-            )
+            if mask is None or bool(mask[i]):
+                starts.append(_sample_slot_start(i, boss_hp_frac))
+            else:
+                starts.append({"reuse": True})
         return starts
+
+    def compute_rotate_mask(*, force_all: bool = False) -> np.ndarray:
+        """Select slots eligible for room rotation without truncating in-progress Boss/Large fights."""
+        if force_all:
+            return np.ones(n, dtype=bool)
+        rmask = np.zeros(n, dtype=bool)
+        for i in range(n):
+            cat = slot_categories[i]
+            tr = trackers[i]
+            in_protected_fight = (
+                cat in ("boss", "miniboss", "normal_large")
+                and tr.mode_tag == "clear"
+                and (
+                    slot_completed_eps[i] == 0
+                    or tr.segment_steps >= cfg.protect_fight_min_steps
+                )
+            )
+            if in_protected_fight:
+                continue
+            stale_boss_hp = cat in ("boss", "miniboss") and abs(float(slot_boss_hp[i]) - active_boss_hp) > 1e-4
+            if stale_boss_hp or slot_completed_eps[i] >= cfg.max_episodes_per_room or slot_completed_eps[i] >= 1:
+                rmask[i] = True
+        return rmask
 
     progress_path = out_dir / "progress.jsonl"
     best_score = -1e9
@@ -670,20 +707,33 @@ def train_m3_ppo(
                 )
             )
             if need_rotate:
-                vec_obs, _ = vec.reset(options={"starts": build_goto_starts(active_boss_hp)})
-                raw_dicts, snaps = unpack_batch_snapshots(vec_obs)
-                cur_ep_ret[:] = 0.0
-                cur_ep_len[:] = 0
-                prev_moves = [None] * n
-                prev_shoots = [None] * n
-                episode_starts[:] = 1.0
-                hidden = policy.init_hidden(n, device)
-                for i in range(n):
-                    g_i, st_i, nav_i = trackers[i].reset(snaps[i], rng, room_category=slot_categories[i])
-                    active_goals[i] = g_i
-                    active_styles[i] = st_i
-                    nav_labels[i] = nav_i
-                obs_np = encode_from_unpacked(raw_dicts, prev_moves, prev_shoots, active_goals, active_styles)
+                rot_mask = compute_rotate_mask(force_all=curriculum_advanced)
+                if rot_mask.any():
+                    rot_starts = build_goto_starts(active_boss_hp, mask=rot_mask)
+                    if rot_mask.all():
+                        vec_obs, _ = vec.reset(options={"starts": rot_starts})
+                    else:
+                        vec_obs, _ = vec.reset(options={"reset_mask": rot_mask, "starts": rot_starts})
+                    rot_idx = np.where(rot_mask)[0]
+                    for i in rot_idx:
+                        length = int(vec_obs["length"][i])
+                        if length <= 0:
+                            raw_dicts[i] = None
+                            snaps[i] = dead_snapshot()
+                        else:
+                            fd = decode_gym_obs({"frame": vec_obs["frame"][i], "length": length})
+                            raw_dicts[i] = fd
+                            snaps[i] = decode_v3_dict(fd)
+                        cur_ep_ret[i] = 0.0
+                        cur_ep_len[i] = 0
+                        prev_moves[i] = None
+                        prev_shoots[i] = None
+                        episode_starts[i] = 1.0
+                        g_i, st_i, nav_i = trackers[i].reset(snaps[i], rng, room_category=slot_categories[i])
+                        active_goals[i] = g_i
+                        active_styles[i] = st_i
+                        nav_labels[i] = nav_i
+                    obs_np = encode_from_unpacked(raw_dicts, prev_moves, prev_shoots, active_goals, active_styles)
 
             buf.reset()
             policy.eval()
@@ -738,17 +788,20 @@ def train_m3_ppo(
                     if res.goal_outcome is not None and res.completed_kind is not None:
                         ok = 1.0 if res.goal_outcome == "success" else 0.0
                         if res.completed_kind == "clear":
-                            cat = slot_categories[i]
-                            if cat == "boss":
-                                clear_boss_win.append(ok)
-                            elif cat == "miniboss":
-                                clear_mini_win.append(ok)
-                            else:
-                                clear_norm_win.append(ok)
-                                if cat == "normal_large":
-                                    clear_large_win.append(ok)
+                            # Record at most once per room visit so short easy rooms cannot bias win rates
+                            if not bool(slot_recorded_clear[i]):
+                                slot_recorded_clear[i] = True
+                                cat = slot_categories[i]
+                                if cat == "boss":
+                                    clear_boss_win.append(ok)
+                                elif cat == "miniboss":
+                                    clear_mini_win.append(ok)
                                 else:
-                                    clear_1x1_win.append(ok)
+                                    clear_norm_win.append(ok)
+                                    if cat == "normal_large":
+                                        clear_large_win.append(ok)
+                                    else:
+                                        clear_1x1_win.append(ok)
                             if res.goal_outcome == "success":
                                 if res.completed_style == CombatStyle.SPEEDRUN:
                                     spd_clear_steps.append(res.completed_steps)
@@ -787,6 +840,7 @@ def train_m3_ppo(
                 if done_mask.any():
                     done_idx = np.where(done_mask)[0]
                     for i in done_idx:
+                        slot_completed_eps[i] += 1
                         ep_returns.append(float(cur_ep_ret[i]))
                         ep_hurts.append(float(trackers[i].ep_hurt))
                         ep_lens.append(int(cur_ep_len[i]))

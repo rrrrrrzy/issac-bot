@@ -247,6 +247,9 @@ class GoalRewardConfig:
     hold_drift_penalty: float = 0.03
     hold_complete_bonus: float = 0.80
     goal_timeout_penalty: float = 0.50
+    clear_timeout_penalty: float = 0.80
+    boss_clear_bonus: float = 1.50
+    large_clear_bonus: float = 0.50
     escape_penalty: float = 0.60
 
     # Style-conditioned CLEAR reward shaping (steady vs speedrun)
@@ -257,9 +260,9 @@ class GoalRewardConfig:
     speedrun_fast_clear_bonus: float = 0.80
     speedrun_fast_ref_steps: int = 120
     speedrun_boss_fast_ref_steps: int = 320
-    # Steady: light step penalty + heavy hurt penalty + zero-damage clear bonus
-    steady_clear_step_penalty: float = 0.001
-    steady_extra_hurt_penalty: float = 0.60
+    # Steady: light step penalty + moderate hurt penalty + zero-damage clear bonus
+    steady_clear_step_penalty: float = 0.002
+    steady_extra_hurt_penalty: float = 0.30
     steady_no_hit_clear_bonus: float = 0.70
 
 
@@ -580,6 +583,10 @@ class GoalEpisodeTracker:
                 )
 
             if next_snap.room_clear and len(next_snap.active_enemies) == 0:
+                if is_boss_cat:
+                    reward += c.boss_clear_bonus
+                elif self.room_category == "normal_large":
+                    reward += c.large_clear_bonus
                 if style == CombatStyle.SPEEDRUN:
                     ref = c.speedrun_boss_fast_ref_steps if is_boss_cat else c.speedrun_fast_ref_steps
                     speed_frac = max(0.0, 1.0 - float(seg_steps) / float(max(1, ref)))
@@ -608,6 +615,7 @@ class GoalEpisodeTracker:
             else:
                 clear_lim = c.clear_horizon
             if self.segment_steps >= clear_lim or self.episode_steps >= episode_horizon or env_trunc:
+                reward -= c.clear_timeout_penalty
                 return GoalStepResult(
                     reward=reward,
                     episode_done=True,
