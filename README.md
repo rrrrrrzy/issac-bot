@@ -10,8 +10,11 @@
 
 ## 当前状态
 
-- 已完成：方案设计（[PLAN.md](PLAN.md)）、环境准备与无头离线 Steam 运维脚本（[docs/env-setup.md](docs/env-setup.md)）、**M0 环境验证**（AIsaac 0.2.0 离线自检 + 真机 `smoke.py` + 吞吐/延迟基准，8 进程并行 12,187 logic frames/s ≈ 406× 实时）。
-- 下一步：**M1 仲裁层契约**（`src/arbiter/` 状态机、干预协议、事件日志与清房→走门闭环 demo）。
+- 已完成：
+  - 方案设计（[PLAN.md](PLAN.md)）与无头离线 Steam 运维脚本（[docs/env-setup.md](docs/env-setup.md)）
+  - **M0 环境验证**：AIsaac 0.2.0 离线自检 + 真机 `smoke.py` + 吞吐/延迟基准（8 进程并行 12,187 logic frames/s ≈ 406× 实时）
+  - **M1 仲裁层契约**：`src/arbiter/` 四态状态机、干预协议、动作头掩码合成、JSONL + ABPS 确定性回放、20 项单测与真机多房闭环 Demo（`bash scripts/run_m1.sh`）
+- 下一步：**M2 战斗基线**（`src/combat/` 观测/动作封装、PPO 训练器与单怪/少怪课程）。
 
 ## 已定决策
 
