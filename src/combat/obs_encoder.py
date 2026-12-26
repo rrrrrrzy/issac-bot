@@ -399,10 +399,15 @@ def encode_v3_dict(
         is_pickup = (kinds == V3.ENTITY_KIND["pickup"]).astype(np.float32)
         cdmg = e_sub[:, _E_CDMG]
 
+        # Fireplaces (type=33) and Movable TNT (type=292) report IsEnemy()=true (nf=1) in AB+
+        # even though they are environmental props, not combat enemies.
+        is_fireplace = types == FIREPLACE_ENTITY_TYPE
+        is_non_combat_prop = is_fireplace | (types == 292)
+
         # Non-enemy environmental damage/blocking entities (lit fireplaces type=33 cdmg>0, red/blue fires, spikes)
         is_env_hazard_mask = (
             (cdmg > 0.0)
-            & (is_enemy < 0.5)
+            & ((is_enemy < 0.5) | is_fireplace)
             & (is_proj < 0.5)
             & (is_tear < 0.5)
             & (is_laser < 0.5)
@@ -428,7 +433,9 @@ def encode_v3_dict(
                 canvas[1, fr, fc] = 1.0   # solid channel
                 canvas[7, fr, fc] = 0.0   # non-walkable
 
-        hostile_mask = (is_vuln > 0.5) | (can_shut > 0.5) | ((is_enemy > 0.5) & (kinds == V3.ENTITY_KIND["npc"]))
+        hostile_mask = (~is_non_combat_prop) & (
+            (is_vuln > 0.5) | (can_shut > 0.5) | ((is_enemy > 0.5) & (kinds == V3.ENTITY_KIND["npc"]))
+        )
         proj_mask = (is_proj > 0.5) | (is_laser > 0.5)
 
         # Rasterize enemies and enemy projectiles onto full-room canvas so CNN & 7x7 local crop see terrain+entities together

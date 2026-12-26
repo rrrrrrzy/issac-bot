@@ -372,23 +372,38 @@ def decode_v3_dict(frame_dict: Mapping[str, np.ndarray]) -> RoomSnapshot:
     enemies: list[EntityInfo] = []
     projectiles: list[EntityInfo] = []
     pickups: list[EntityInfo] = []
+    minimap_room_clear = all(cur_clear_flags) if cur_clear_flags else None
     n_e = len(E)
     if n_e > 0:
         kinds_e = np.rint(E[:, _E_KIND]).astype(np.int32)
         types_e = np.rint(E[:, _E_TYPE]).astype(np.int32)
         nflags_e = np.rint(E[:, _E_NPC_FLAGS]).astype(np.int32)
         cdmg_e = E[:, _E_CDMG]
-        is_hostile = ((nflags_e & 2) != 0) | ((nflags_e & 8) != 0) | (((nflags_e & 1) != 0) & (kinds_e == V3.ENTITY_KIND["npc"]))
-        is_proj_e = (kinds_e == V3.ENTITY_KIND["projectile"]) | (kinds_e == V3.ENTITY_KIND["laser"])
-        is_pick_e = kinds_e == V3.ENTITY_KIND["pickup"]
 
-        # Mark lit fire places (type=33, cdmg>0) as non-walkable so BFS does not path through fire
-        fire_idx = np.flatnonzero((types_e == 33) & (cdmg_e > 0.0) & (~is_hostile))
+        # Fireplaces (33) and Movable TNT (292) have IsEnemy()==true (nf=1) in AB+ but are
+        # never combat enemies and never shut doors.
+        is_non_combat_prop = (types_e == 33) | (types_e == 292)
+
+        # Mark ALL lit fireplaces (type=33, cdmg>0) as non-walkable so BFS routes around fire
+        fire_idx = np.flatnonzero((types_e == 33) & (cdmg_e > 0.0))
         for fi_np in fire_idx:
             fi = int(fi_np)
             fc, fr = cell_of_pos(float(E[fi, _E_X]), float(E[fi, _E_Y]), grid_w, grid_h)
             if 0 <= fr < grid_h and 0 <= fc < grid_w:
                 walkable[fr, fc] = False
+
+        if minimap_room_clear is True:
+            # In an already-cleared room, ignore unkillable traps/turrets (Grimaces, Spike Blocks, etc.)
+            # whose npc_flags only has IsEnemy (bit 0) without vulnerable (bit 1) or door-shutting (bit 3).
+            is_hostile = (~is_non_combat_prop) & (((nflags_e & 2) != 0) | ((nflags_e & 8) != 0))
+        else:
+            is_hostile = (~is_non_combat_prop) & (
+                ((nflags_e & 2) != 0)
+                | ((nflags_e & 8) != 0)
+                | (((nflags_e & 1) != 0) & (kinds_e == V3.ENTITY_KIND["npc"]))
+            )
+        is_proj_e = (kinds_e == V3.ENTITY_KIND["projectile"]) | (kinds_e == V3.ENTITY_KIND["laser"])
+        is_pick_e = kinds_e == V3.ENTITY_KIND["pickup"]
 
         relevant = np.flatnonzero(is_hostile | is_proj_e | is_pick_e)
         for i_np in relevant:
@@ -417,7 +432,7 @@ def decode_v3_dict(frame_dict: Mapping[str, np.ndarray]) -> RoomSnapshot:
             else:
                 pickups.append(ent)
 
-    room_clear = all(cur_clear_flags) if cur_clear_flags else (len(enemies) == 0)
+    room_clear = minimap_room_clear if minimap_room_clear is not None else (len(enemies) == 0)
 
     return RoomSnapshot(
         dead=dead,

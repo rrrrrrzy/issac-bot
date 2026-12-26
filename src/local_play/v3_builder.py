@@ -262,6 +262,7 @@ def build_v3_frame(
         row[_E_COL["height"]] = float(ent.get("height", 0.0))
         row[_E_COL["fall"]] = float(ent.get("fall", 0.0))
         row[_E_COL["scale"]] = float(ent.get("scale", 0.0))
+        row[_E_COL["price"]] = float(ent.get("price", 0.0))
         row[_E_COL["identity_known"]] = float(ent.get("identity_known", 1))
 
         if "anim_id" in ent and int(ent["anim_id"]) > 0:

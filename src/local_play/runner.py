@@ -120,7 +120,7 @@ def run_local_session(
     allow_online_steam: bool = False,
     skip_safety_check: bool = False,
     log_events_path: str | Path | None = None,
-    poll_interval_s: float = 0.002,
+    poll_interval_s: float = 0.0005,
 ) -> int:
     """Run the real-time local inference bridge until interrupted."""
     if not skip_safety_check:

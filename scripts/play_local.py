@@ -57,8 +57,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--style",
         choices=("steady", "speedrun"),
-        default="steady",
-        help="Initial combat style (switchable live via F7): steady | speedrun",
+        default="speedrun",
+        help="Initial combat style (switchable live via F7): steady | speedrun (default: speedrun)",
     )
     parser.add_argument(
         "--stochastic",

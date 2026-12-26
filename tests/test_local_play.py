@@ -371,3 +371,94 @@ def test_install_local_mod_script_and_lua_static_checks(tmp_path: Path):
         check=True,
     )
     assert not (mods_dir / "issac_bot_local").exists()
+
+
+def test_local_macro_collects_hearts_pedestals_and_avoids_shop_and_combat_stall():
+    ctrl = LocalPlayController(HeuristicCombatPolicy(), mode=ControlMode.AUTO, style=CombatStyle.SPEEDRUN)
+    assert ctrl.arbiter.config.combat_stall_timeout_frames == 0
+
+    # 1) Injured player in cleared room with red heart at cell (10, 4) -> navigates to pickup first
+    red_heart = {
+        "type": 5, "variant": 10, "subtype": 1,
+        "x": 40.0 + 10.5 * 40.0, "y": 120.0 + 4.5 * 40.0,
+        "vx": 0.0, "vy": 0.0, "size": 12.0, "cdmg": 0.0,
+        "sprite_frame": 0, "age": 10, "flip_x": 0, "kind": 5,
+        "npc_flags": 0, "champion": 0, "boss_hp": 0.0, "height": 0.0, "fall": 0.0, "price": 0,
+    }
+    raw_injured = _make_lua_raw_frame(seq=1, frame=4, clear=1, enemies=[red_heart])
+    raw_injured["player"]["hearts"] = 4.0  # injured (max 6)
+    act, _ = ctrl.process_raw_state(raw_injured)
+    assert act["active"] is True
+    assert ctrl.arbiter.active_goal is not None
+    assert ctrl.arbiter.active_goal.kind == GoalKind.GOTO_CELL
+    assert ctrl.arbiter.active_goal.target == (10, 4)
+
+    # 2) Full HP player ignores red heart and picks door instead
+    ctrl2 = LocalPlayController(HeuristicCombatPolicy(), mode=ControlMode.AUTO)
+    raw_full = _make_lua_raw_frame(seq=1, frame=4, clear=1, enemies=[red_heart])
+    raw_full["player"]["hearts"] = 6.0
+    ctrl2.process_raw_state(raw_full)
+    assert ctrl2.arbiter.active_goal is not None
+    assert ctrl2.arbiter.active_goal.kind == GoalKind.GOTO_DOOR
+
+    # 3) Treasure room pedestal item is collected automatically, whereas Shop room skips paid pickups
+    pedestal = dict(red_heart, variant=100, subtype=12)  # Magic Mushroom
+    ctrl3 = LocalPlayController(HeuristicCombatPolicy(), mode=ControlMode.AUTO)
+    raw_treasure = _make_lua_raw_frame(seq=1, frame=4, clear=1, enemies=[pedestal])
+    raw_treasure["room_type"] = int(RoomType.TREASURE)
+    ctrl3.process_raw_state(raw_treasure)
+    assert ctrl3.arbiter.active_goal is not None
+    assert ctrl3.arbiter.active_goal.kind == GoalKind.GOTO_CELL
+    assert ctrl3.arbiter.active_goal.target == (10, 4)
+
+    ctrl4 = LocalPlayController(HeuristicCombatPolicy(), mode=ControlMode.AUTO)
+    raw_shop = _make_lua_raw_frame(seq=1, frame=4, clear=1, enemies=[dict(red_heart, variant=20, subtype=1, price=5)])
+    raw_shop["room_type"] = int(RoomType.SHOP)
+    ctrl4.process_raw_state(raw_shop)
+    assert ctrl4.arbiter.active_goal is not None
+    assert ctrl4.arbiter.active_goal.kind == GoalKind.GOTO_DOOR
+
+    # 4) Long combat (> 500 frames) does NOT trigger combat_stall ESCALATE freeze
+    ctrl5 = LocalPlayController(HeuristicCombatPolicy(), mode=ControlMode.AUTO)
+    ctrl5.process_raw_state(_make_lua_raw_frame(seq=1, frame=4, clear=0))
+    act_long, _ = ctrl5.process_raw_state(_make_lua_raw_frame(seq=2, frame=600, clear=0))
+    assert act_long["active"] is True
+    assert "ESCALATE" not in act_long["status"]
+
+
+def test_cleared_room_with_lit_fireplaces_nf1_switches_to_macro_and_avoids_fire():
+    # Exact real AB+ fireplace signature: type=33, kind=6 (npc), npc_flags=1 (IsEnemy=true), cdmg=1.0
+    lit_fire = {
+        "type": 33, "variant": 0, "subtype": 0,
+        "x": 40.0 + 8.5 * 40.0, "y": 120.0 + 4.5 * 40.0,
+        "vx": 0.0, "vy": 0.0, "size": 16.0, "cdmg": 1.0,
+        "sprite_frame": 0, "age": 100, "flip_x": 0, "kind": 6,
+        "npc_flags": 1, "champion": 1, "boss_hp": 0.0, "height": 0.0, "fall": 0.0,
+    }
+    raw = _make_lua_raw_frame(seq=1, frame=40, clear=1, enemies=[lit_fire])
+    v3 = build_v3_frame(raw)
+    snap = decode_v3_dict(v3)
+    assert snap.room_clear is True
+    assert len(snap.enemies) == 0
+    assert snap.in_combat is False
+    # Lit fireplace cell (col=8, row=4) must be blocked in walkable so BFS walks around it
+    assert not snap.walkable[4, 8]
+
+    ctrl = LocalPlayController(HeuristicCombatPolicy(), mode=ControlMode.AUTO, style=CombatStyle.SPEEDRUN)
+    act, _ = ctrl.process_raw_state(raw)
+    assert act["active"] is True
+    assert "MACRO" in act["status"]
+    assert "COMBAT" not in act["status"]
+    assert ctrl.arbiter.active_goal is not None
+    assert ctrl.arbiter.active_goal.kind == GoalKind.GOTO_DOOR
+
+    if HAS_TORCH:
+        enc = encode_v3_dict(v3)
+        assert enc.canvas[4, 4, 8] == 1.0   # hazard
+        assert enc.canvas[12, 4, 8] == 1.0  # env_hazard_map
+        assert enc.canvas[1, 4, 8] == 1.0   # solid
+        assert enc.canvas[7, 4, 8] == 0.0   # non-walkable
+        assert enc.canvas[10, 4, 8] == 0.0  # NOT rasterized as combat enemy
+        assert enc.entities[0, 29] == 1.0   # is_env_hazard == 1.0
+        assert enc.aim_label == 0           # do not aim at fireplace
+

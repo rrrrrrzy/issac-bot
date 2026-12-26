@@ -12,17 +12,148 @@ from arbiter import (
     ArbiterMode,
     CombatAction,
     CombatStyle,
+    DoorInfo,
+    EntityInfo,
     EventLog,
     GoalIntent,
     GoalKind,
+    Intent,
     MacroAction,
     MaskIntent,
     RoomSnapshot,
+    RoomType,
+    cell_of_pos,
     decode_v3_dict,
 )
-from arbiter.stubs import ScriptedMacroPolicy
+from arbiter.stubs import ScriptedMacroPolicy, bfs_path
 
 from .v3_builder import build_v3_frame
+
+
+# Red heart subtypes (full=1, half=2, double=5); soul/black/eternal/bone/blended subtypes (3, 4, 6, 8, 10, 11)
+_RED_HEART_SUBTYPES = {1, 2, 5}
+_BONUS_HEART_SUBTYPES = {3, 4, 6, 8, 10, 11}
+_FREE_PICKUP_VARIANTS = {20, 30, 40}  # coin, key, bomb
+_PAID_ROOM_TYPES = {int(RoomType.SHOP), int(RoomType.DEVIL), int(RoomType.BLACK_MARKET)}
+_PEDESTAL_ROOM_TYPES = {int(RoomType.TREASURE), int(RoomType.BOSS), int(RoomType.ANGEL)}
+
+
+class LocalMacroPolicy(ScriptedMacroPolicy):
+    """Enhanced local-play L2 macro: collects safe free hearts/pickups/pedestals after clearing,
+    prefers Treasure rooms before Boss/normal rooms, and never gets stuck on unreachable drops."""
+
+    def __init__(self, *, door_timeout_frames: int = 240, pickup_timeout_frames: int = 90) -> None:
+        super().__init__(door_timeout_frames=door_timeout_frames)
+        self.pickup_timeout_frames = int(pickup_timeout_frames)
+        self._attempted_pickups: dict[tuple[int, ...], set[tuple[int, int]]] = {}
+
+    def reset(self) -> None:
+        super().reset()
+        self._attempted_pickups.clear()
+
+    def _select_door(self, snapshot: RoomSnapshot) -> DoorInfo | None:
+        open_doors = [
+            d
+            for d in snapshot.open_doors
+            if (d.col, d.row) not in self._failed_doors.get(snapshot.room_id, set())
+        ]
+        if not open_doors:
+            open_doors = list(snapshot.open_doors)
+        if not open_doors:
+            return None
+
+        back_dir = {"up": "down", "down": "up", "left": "right", "right": "left"}.get(self._last_door_dir or "")
+        pref_map = {
+            int(RoomType.TREASURE): 0,
+            int(RoomType.DEFAULT): 1,
+            int(RoomType.SHOP): 2,
+            int(RoomType.BOSS): 3,
+        }
+        avoid_set = {int(RoomType.CURSE), int(RoomType.SACRIFICE)}
+
+        def rank(d: DoorInfo) -> tuple[int, int, int, int, int]:
+            avoid = 1 if d.target_type in avoid_set else 0
+            visited_pen = 1 if d.visited else 0
+            back_pen = 1 if (back_dir and d.direction == back_dir and len(open_doors) > 1) else 0
+            type_pref = pref_map.get(d.target_type, 5)
+            return (avoid, visited_pen, back_pen, type_pref, d.row * 32 + d.col)
+
+        return min(open_doors, key=rank)
+
+    def _is_wanted_pickup(self, snapshot: RoomSnapshot, ent: EntityInfo) -> bool:
+        p = snapshot.player
+        if p is None:
+            return False
+        if p.room_type in _PAID_ROOM_TYPES:
+            return False
+        # Hearts
+        if ent.variant == 10:
+            if ent.subtype in _RED_HEART_SUBTYPES:
+                return p.hearts < p.max_hearts - 1e-4
+            if ent.subtype in _BONUS_HEART_SUBTYPES:
+                return (p.max_hearts + p.soul) < 24.0
+            return False
+        # Coins / keys / bombs
+        if ent.variant in _FREE_PICKUP_VARIANTS:
+            return True
+        # Free collectible pedestals in Treasure / Boss / Angel rooms
+        if ent.variant == 100 and ent.subtype > 0 and p.room_type in _PEDESTAL_ROOM_TYPES:
+            return True
+        return False
+
+    def _select_pickup_cell(self, snapshot: RoomSnapshot) -> tuple[int, int] | None:
+        if snapshot.player is None or not snapshot.pickups:
+            return None
+        p = snapshot.player
+        tried = self._attempted_pickups.get(snapshot.room_id, set())
+        best: tuple[int, tuple[int, int]] | None = None
+        for ent in snapshot.pickups:
+            if not self._is_wanted_pickup(snapshot, ent):
+                continue
+            cell = cell_of_pos(ent.x, ent.y, snapshot.grid_w, snapshot.grid_h)
+            if cell in tried:
+                continue
+            if not bool(snapshot.walkable[cell[1], cell[0]]):
+                continue
+            path = bfs_path(snapshot, (p.col, p.row), cell, allow_goal_wall=False)
+            if path is None:
+                continue
+            # Prefer pedestals and hearts first, then shortest BFS path
+            prio = 0 if ent.variant in (100, 10) else 1
+            cand = (prio * 100 + len(path), cell)
+            if best is None or cand[0] < best[0]:
+                best = cand
+        return best[1] if best is not None else None
+
+    def plan_intents(
+        self,
+        snapshot: RoomSnapshot,
+        active_goal: GoalIntent | None,
+        escalate_reason: str | None,
+    ) -> list[Intent]:
+        if snapshot.dead:
+            return []
+
+        if escalate_reason == "goal_timeout":
+            if active_goal is not None and active_goal.kind == GoalKind.GOTO_CELL and active_goal.target:
+                self._attempted_pickups.setdefault(snapshot.room_id, set()).add(active_goal.target)
+                return super().plan_intents(snapshot, None, None)
+
+        if not snapshot.in_combat and active_goal is None and escalate_reason is None:
+            pickup_cell = self._select_pickup_cell(snapshot)
+            if pickup_cell is not None:
+                self._attempted_pickups.setdefault(snapshot.room_id, set()).add(pickup_cell)
+                self._intent_counter += 1
+                return [
+                    GoalIntent(
+                        kind=GoalKind.GOTO_CELL,
+                        target=pickup_cell,
+                        timeout_frames=self.pickup_timeout_frames,
+                        id=f"local_pickup_{self._intent_counter}",
+                    )
+                ]
+
+        return super().plan_intents(snapshot, active_goal, escalate_reason)
 
 
 class ControlMode(str, Enum):
@@ -61,13 +192,13 @@ class LocalPlayController:
         *,
         macro_policy: ScriptedMacroPolicy | None = None,
         mode: ControlMode = ControlMode.AUTO,
-        style: CombatStyle = CombatStyle.STEADY,
-        combat_stall_timeout_frames: int = 360,
+        style: CombatStyle = CombatStyle.SPEEDRUN,
+        combat_stall_timeout_frames: int = 0,
         door_timeout_frames: int = 240,
         record_events: bool = False,
     ) -> None:
         self.combat_policy = combat_policy
-        self.macro_policy = macro_policy or ScriptedMacroPolicy(door_timeout_frames=door_timeout_frames)
+        self.macro_policy = macro_policy or LocalMacroPolicy(door_timeout_frames=door_timeout_frames)
         self.arbiter = Arbiter(ArbiterConfig(combat_stall_timeout_frames=combat_stall_timeout_frames))
         self.mode: ControlMode = mode
         self.style: CombatStyle = style

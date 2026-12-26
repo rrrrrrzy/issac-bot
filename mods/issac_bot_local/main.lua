@@ -27,6 +27,7 @@ local ACTION_PATH = IPC_DIR .. "/action.json"
 
 local DECISION_INTERVAL = 4       -- Matches AIsaac 0.2.0 training step size (4 logic frames)
 local STALE_FRAME_LIMIT = 24      -- Auto-release control if Python hasn't answered within 24 logic frames (~0.8s)
+local SYNC_WAIT_LIMIT_S = 0.012   -- Bounded <=12ms wait for 0-frame synchronous action alignment (skipped when Python offline)
 local DOOR_HIDDEN = 7             -- Secret room closed door variant (masked to wall in visible-v3)
 local TYPE_BOMB = 4               -- EntityType.ENTITY_BOMBDROP (4)
 local MAX_GRID_CELLS = 448        -- 28 x 16 canvas upper bound
@@ -107,6 +108,8 @@ local state = {
 	-- Latest action received from Python
 	ai_active = false,
 	control_utility = false,
+	python_connected = false,
+	sync_misses = 0,
 	last_action_seq = -1,
 	last_action_frame = -1000,
 	held = {},
@@ -275,17 +278,42 @@ end
 
 local function poll_action_file()
 	if not HAS_LUADEBUG then
-		return
+		return false
 	end
 	local fh = io.open(ACTION_PATH, "r")
 	if fh == nil then
-		return
+		return false
 	end
 	local content = fh:read("*a")
 	fh:close()
 	local act = parse_action_json(content)
 	if act ~= nil and (act.seq ~= state.last_action_seq or act.active ~= state.ai_active) then
 		apply_action_payload(act)
+		if act.seq == state.seq then
+			state.python_connected = true
+			state.sync_misses = 0
+		end
+		return true
+	end
+	return false
+end
+
+local function wait_for_sync_action(target_seq)
+	if not HAS_LUADEBUG or os.clock == nil or not state.python_connected then
+		poll_action_file()
+		return
+	end
+	local deadline = os.clock() + SYNC_WAIT_LIMIT_S
+	while os.clock() < deadline do
+		poll_action_file()
+		if state.last_action_seq == target_seq then
+			state.sync_misses = 0
+			return
+		end
+	end
+	state.sync_misses = state.sync_misses + 1
+	if state.sync_misses >= 2 then
+		state.python_connected = false
 	end
 end
 
@@ -501,6 +529,8 @@ local function build_entities(curses)
 				kind = 4
 			elseif t == 5 then
 				kind = 5
+				local pk = e:ToPickup()
+				rec.price = (pk ~= nil and tonumber(pk.Price)) or 0
 				if (curses & 64) ~= 0 and e.Variant == 100 then
 					rec.subtype = 0
 					rec.identity_known = 0
@@ -665,8 +695,8 @@ mod:AddCallback(ModCallbacks.MC_POST_UPDATE, function()
 	if state.force_publish or (frame - state.last_sent_frame) >= DECISION_INTERVAL then
 		state.force_publish = false
 		publish_state(game)
-		-- Quick second poll in case Python responded immediately
-		poll_action_file()
+		-- Bounded short spin (<=12ms when Python is connected) for 0-frame synchronous alignment
+		wait_for_sync_action(state.seq)
 	end
 end)
 
