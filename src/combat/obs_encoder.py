@@ -28,8 +28,8 @@ MAX_ENTITIES = 64
 CANVAS_CHANNELS = 13  # inside, solid, pit, destr, hazard, door, door_open, walkable, player_pos, goal_pos, enemy_map, proj_map, env_hazard_map
 CANVAS_H = V3.CANVAS_H  # 16
 CANVAS_W = V3.CANVAS_W  # 28
-PLAYER_DIM = 24
-ENTITY_NUM_DIM = 30  # 22 geometry/flags + champion(2) + height + fall + sprite_frame + flip_x + los_clear + is_env_hazard
+PLAYER_DIM = 32  # 24 base + 4 ortho_lane_hit (U/R/D/L) + 4 ortho_clear_dist (U/R/D/L)
+ENTITY_NUM_DIM = 31  # 22 geometry/flags + champion(2) + height + fall + sprite_frame + flip_x + los_clear + is_env_hazard + in_ortho_lane
 PREV_ACTION_DIM = V3.HEAD_SIZES[0] + V3.HEAD_SIZES[1]  # 9 + 5 = 14
 GOAL_DIM = 8  # [clear, goto_cell, style_speedrun, hold, rel_tx, rel_ty, dist, active]
 ENTITY_TYPE_BUCKETS = 1024
@@ -253,6 +253,79 @@ def _compute_los_clear_batch(
     return (~blocked).astype(np.float32)
 
 
+def _compute_ortho_lanes(
+    px: float,
+    py: float,
+    pcol: int,
+    prow: int,
+    player_range: float,
+    ex: np.ndarray,
+    ey: np.ndarray,
+    esize: np.ndarray,
+    hostile_mask: np.ndarray,
+    solid_grid: np.ndarray,
+    inside_grid: np.ndarray,
+    gw_i: int,
+    gh_i: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute Isaac's 4 orthogonal cardinal firing lanes (UP=0, RIGHT=1, DOWN=2, LEFT=3).
+
+    Uses strictly public visible-v3 player position, range, solid/inside canvas, and entity coords.
+    Pits (`solid=0, inside=1`) do NOT block tears; solid obstacles & walls DO block tears.
+    Returns:
+      - lane_hit: (4,) float32 in {0, 1}, whether shooting along U/R/D/L can hit a hostile enemy
+        within tear range BEFORE hitting a solid rock/wall.
+      - lane_clear_norm: (4,) float32, unobstructed tear distance along U/R/D/L divided by 300px.
+      - in_ortho_lane: (N,) float32 in {0, 1}, whether each entity lies inside an unobstructed
+        cardinal firing corridor within tear range.
+    """
+    eff_range = (player_range + 32.0) if player_range > 10.0 else 292.0
+    eff_range = float(np.clip(eff_range, 160.0, 640.0))
+    cell = float(V3.CELL)
+    dirs = ((0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0))  # U, R, D, L (matches SHOOT 1..4)
+
+    clear_dist = np.zeros(4, dtype=np.float32)
+    step_px = 8.0
+    n_steps = int(np.ceil(eff_range / step_px))
+    for d_idx, (ux, uy) in enumerate(dirs):
+        cd = 0.0
+        for k in range(1, n_steps + 1):
+            dist_k = min(eff_range, k * step_px)
+            rx = px + ux * dist_k
+            ry = py + uy * dist_k
+            rc = int(np.floor(rx / cell))
+            rr = int(np.floor(ry / cell))
+            if rc == pcol and rr == prow:
+                cd = dist_k
+                continue
+            if rc < 0 or rc >= gw_i or rr < 0 or rr >= gh_i:
+                break
+            if inside_grid[rr, rc] < 0.5 or solid_grid[rr, rc] > 0.5:
+                break
+            cd = dist_k
+        clear_dist[d_idx] = cd
+
+    lane_clear_norm = np.clip(clear_dist / 300.0, 0.0, 2.0).astype(np.float32)
+    lane_hit = np.zeros(4, dtype=np.float32)
+    n = len(ex)
+    in_ortho_lane = np.zeros((n,), dtype=np.float32)
+    if n > 0:
+        dx = ex - px
+        dy = ey - py
+        half_w = np.maximum(24.0, esize + 14.0)
+        reach_pad = np.maximum(esize, 12.0)
+        for d_idx, (ux, uy) in enumerate(dirs):
+            fwd = dx * ux + dy * uy
+            perp = np.abs(dx * (-uy) + dy * ux)
+            max_fwd = float(clear_dist[d_idx]) + reach_pad
+            hit_d = (fwd > 4.0) & (fwd <= max_fwd) & (perp <= half_w)
+            if np.any(hit_d):
+                in_ortho_lane = np.where(hit_d, 1.0, in_ortho_lane)
+                if np.any(hit_d & hostile_mask):
+                    lane_hit[d_idx] = 1.0
+    return lane_hit, lane_clear_norm, in_ortho_lane
+
+
 def _compute_wall_distances(
     px: float,
     py: float,
@@ -368,6 +441,9 @@ def encode_v3_dict(
     enemy_count = 0
     proj_count = 0
     aim_label = 0
+    p_range = float(p0[_P_RANGE])
+    lane_hit = np.zeros(4, dtype=np.float32)
+    lane_clear_norm = np.zeros(4, dtype=np.float32)
 
     if n_ent > 0:
         e_sub = np.nan_to_num(E[:n_ent], nan=0.0, posinf=0.0, neginf=0.0)
@@ -388,7 +464,7 @@ def encode_v3_dict(
         anims = np.rint(e_sub[:, _E_ANIM_ID]).astype(np.int64)
         nflags = np.rint(e_sub[:, _E_NPC_FLAGS]).astype(np.int64)
 
-        is_enemy = ((nflags & 1) != 0).astype(np.float32)
+        is_enemy_raw = ((nflags & 1) != 0).astype(np.float32)
         is_vuln = ((nflags & 2) != 0).astype(np.float32)
         is_boss = ((nflags & 4) != 0).astype(np.float32)
         can_shut = ((nflags & 8) != 0).astype(np.float32)
@@ -403,11 +479,12 @@ def encode_v3_dict(
         # even though they are environmental props, not combat enemies.
         is_fireplace = types == FIREPLACE_ENTITY_TYPE
         is_non_combat_prop = is_fireplace | (types == 292)
+        is_enemy = np.where(is_non_combat_prop, 0.0, is_enemy_raw).astype(np.float32)
 
         # Non-enemy environmental damage/blocking entities (lit fireplaces type=33 cdmg>0, red/blue fires, spikes)
         is_env_hazard_mask = (
             (cdmg > 0.0)
-            & ((is_enemy < 0.5) | is_fireplace)
+            & ((is_enemy_raw < 0.5) | is_fireplace)
             & (is_proj < 0.5)
             & (is_tear < 0.5)
             & (is_laser < 0.5)
@@ -446,9 +523,13 @@ def encode_v3_dict(
             np.add.at(canvas[11], (erows[proj_mask], ecols[proj_mask]), 1.0)
             np.clip(canvas[11], 0.0, 1.0, out=canvas[11])
 
-        # Explicit per-entity line-of-sight (solid & outside walls block tears; pits do NOT)
+        # Explicit per-entity diagonal line-of-sight AND 4-way orthogonal cardinal firing lanes
         los_clear = _compute_los_clear_batch(
             px, py, p_cell[0], p_cell[1], ex, ey, ecols, erows, canvas[1], canvas[0], gw_i, gh_i
+        )
+        lane_hit, lane_clear_norm, in_ortho_lane = _compute_ortho_lanes(
+            px, py, p_cell[0], p_cell[1], p_range, ex, ey, e_sub[:, _E_SIZE],
+            hostile_mask, canvas[1], canvas[0], gw_i, gh_i,
         )
 
         aligned_h = np.exp(-np.abs(dy) / 28.0).astype(np.float32)
@@ -488,6 +569,7 @@ def encode_v3_dict(
         ent_num[:n_ent, 27] = (e_sub[:, _E_FLIP_X] > 0.5).astype(np.float32)
         ent_num[:n_ent, 28] = los_clear
         ent_num[:n_ent, 29] = is_env_hazard
+        ent_num[:n_ent, 30] = in_ortho_lane
 
         ent_type[:n_ent] = np.where((types >= 0) & (types < ENTITY_TYPE_BUCKETS), types, ENTITY_TYPE_BUCKETS - 1)
         ent_variant[:n_ent] = _bucket_variant(variants)
@@ -498,21 +580,27 @@ def encode_v3_dict(
         enemy_count = int(hostile_mask.sum())
         proj_count = int(proj_mask.sum())
 
-        # Public geometry auxiliary aim label: ONLY supervise closest enemy with clear line-of-sight!
-        # When all enemies are occluded by rocks/solid obstacles, aim_label stays 0 (ignored by aux_aim loss)
-        # so shared representations are never pushed to shoot straight into rocks.
-        los_ok = los_clear > 0.5
-        vuln_los_idx = np.where((is_vuln > 0.5) & los_ok)[0]
-        if vuln_los_idx.size == 0:
-            vuln_los_idx = np.where(hostile_mask & los_ok)[0]
-        if vuln_los_idx.size > 0:
-            best = vuln_los_idx[int(np.argmin(dist[vuln_los_idx]))]
+        # Public geometry auxiliary aim label: ONLY supervise closest enemy hittable along an
+        # unobstructed 4-way orthogonal firing lane within tear range! Otherwise aim_label=0 (NONE).
+        ortho_ok = in_ortho_lane > 0.5
+        vuln_ortho_idx = np.where((is_vuln > 0.5) & hostile_mask & ortho_ok)[0]
+        if vuln_ortho_idx.size == 0:
+            vuln_ortho_idx = np.where(hostile_mask & ortho_ok)[0]
+        if vuln_ortho_idx.size > 0:
+            best = vuln_ortho_idx[int(np.argmin(dist[vuln_ortho_idx]))]
             bdx = float(dx[best])
             bdy = float(dy[best])
             if abs(bdx) >= abs(bdy):
                 aim_label = 2 if bdx > 0 else 4  # SHOOTRIGHT / SHOOTLEFT
             else:
                 aim_label = 3 if bdy > 0 else 1  # SHOOTDOWN / SHOOTUP
+    else:
+        lane_hit, lane_clear_norm, _ = _compute_ortho_lanes(
+            px, py, p_cell[0], p_cell[1], p_range,
+            np.zeros((0,), dtype=np.float32), np.zeros((0,), dtype=np.float32),
+            np.zeros((0,), dtype=np.float32), np.zeros((0,), dtype=bool),
+            canvas[1], canvas[0], gw_i, gh_i,
+        )
 
     # True 4-way interior wall distances along player's current row/column (fixes narrow & L-shaped rooms)
     left_d, right_d, top_d, bot_d = _compute_wall_distances(
@@ -545,6 +633,14 @@ def encode_v3_dict(
             bot_d,
             enemy_count / 16.0,
             proj_count / 32.0,
+            float(lane_hit[0]),
+            float(lane_hit[1]),
+            float(lane_hit[2]),
+            float(lane_hit[3]),
+            float(lane_clear_norm[0]),
+            float(lane_clear_norm[1]),
+            float(lane_clear_norm[2]),
+            float(lane_clear_norm[3]),
         ],
         dtype=np.float32,
     )

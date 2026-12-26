@@ -76,6 +76,9 @@ def test_encode_obs_shapes_and_public_aim_label():
     np.testing.assert_allclose(enc_door.goal, enc.goal)
     assert enc.entities[0, 28] == 1.0  # los_clear=1 on unobstructed floor
     assert enc.entities[0, 29] == 0.0  # not an env hazard
+    assert enc.entities[0, 30] == 1.0  # in_ortho_lane=1 (directly right within range)
+    assert enc.player[25] == 1.0       # ortho_lane_hit[RIGHT] == 1
+    assert enc.player[24] == 0.0 and enc.player[26] == 0.0 and enc.player[27] == 0.0
     assert enc.canvas[10, 4, 10] == 1.0  # enemy_map rasterized at (col=10, row=4)
 
 
@@ -102,27 +105,45 @@ def test_obs_encoder_rock_los_pit_fire_and_narrow_lshape_walls():
     enc_pit = encode_obs(frame_pit)
     assert enc_pit.entities[0, 28] == 1.0 and enc_pit.aim_label == 2
 
-    # 2) Lit fireplace (type=33, cdmg=1.0, npc_flags=0) rasterized to hazard/solid/env_hazard_map & entity flag
+    # 2) Lit fireplace with REAL AB+ signature (type=33, cdmg=1.0, npc_flags=1) rasterized to hazard/solid & NOT enemy
     frame_fire = _make_v3_frame(enemies=[])
     E_fire = np.zeros((2, V3.EF), dtype=np.float32)
-    # Lit fire at (7, 4)
+    # Lit fire at (7, 4) with npc_flags=1
     E_fire[0, V3.col(V3.E_COLS, "type")] = 33
     E_fire[0, V3.col(V3.E_COLS, "x")] = 300.0
     E_fire[0, V3.col(V3.E_COLS, "y")] = 180.0
     E_fire[0, V3.col(V3.E_COLS, "cdmg")] = 1.0
     E_fire[0, V3.col(V3.E_COLS, "kind")] = V3.ENTITY_KIND["npc"]
+    E_fire[0, V3.col(V3.E_COLS, "npc_flags")] = 1
     # Extinguished fire at (8, 4) (cdmg=0)
     E_fire[1, V3.col(V3.E_COLS, "type")] = 33
     E_fire[1, V3.col(V3.E_COLS, "x")] = 340.0
     E_fire[1, V3.col(V3.E_COLS, "y")] = 180.0
     E_fire[1, V3.col(V3.E_COLS, "cdmg")] = 0.0
     E_fire[1, V3.col(V3.E_COLS, "kind")] = V3.ENTITY_KIND["npc"]
+    E_fire[1, V3.col(V3.E_COLS, "npc_flags")] = 1
     frame_fire["E"] = E_fire
     enc_fire = encode_obs(frame_fire)
+    assert enc_fire.entities[0, 12] == 0.0 and enc_fire.entities[1, 12] == 0.0  # fireplaces never marked is_enemy
     assert enc_fire.entities[0, 29] == 1.0 and enc_fire.entities[1, 29] == 0.0
     assert enc_fire.canvas[4, 4, 7] == 1.0 and enc_fire.canvas[1, 4, 7] == 1.0
     assert enc_fire.canvas[12, 4, 7] == 1.0 and enc_fire.canvas[7, 4, 7] == 0.0
+    assert enc_fire.canvas[10, 4, 7] == 0.0  # NOT enemy_map
     assert enc_fire.canvas[4, 4, 8] == 0.0  # extinguished fire is NOT hazard
+
+    # 2b) Diagonal off-axis enemy (dx=+140, dy=+100) & out-of-range enemy (dx=+340) -> ortho_lane_hit=0, aim_label=0
+    frame_diag = _make_v3_frame(enemies=[(240.0 + 140.0, 180.0 + 100.0, V3.ENTITY_KIND["npc"], 1 | 2 | 8)])
+    frame_diag["P"][0, V3.col(V3.P_COLS, "range")] = 260.0
+    enc_diag = encode_obs(frame_diag)
+    assert enc_diag.entities[0, 28] == 1.0  # diagonal LOS clear
+    assert enc_diag.entities[0, 30] == 0.0  # NOT in any cardinal firing lane
+    assert float(enc_diag.player[24:28].max()) == 0.0
+    assert enc_diag.aim_label == 0
+
+    frame_far = _make_v3_frame(enemies=[(240.0 + 340.0, 180.0, V3.ENTITY_KIND["npc"], 1 | 2 | 8)])
+    frame_far["P"][0, V3.col(V3.P_COLS, "range")] = 260.0
+    enc_far = encode_obs(frame_far)
+    assert enc_far.entities[0, 30] == 0.0 and enc_far.player[25] == 0.0 and enc_far.aim_label == 0
 
     # 3) Narrow room (shape=2, inside only col=5..9 inside gw=15) & concave L-shaped room wall distances
     canvas_narrow = np.zeros((CANVAS_H, CANVAS_W, V3.ROOM_WORDS), dtype=np.float32)

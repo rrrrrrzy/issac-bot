@@ -161,6 +161,9 @@ def evaluate_clear_rooms(
             prev_hp = [_player_hp(s) for s in snaps]
             hurts = np.zeros(n_workers, dtype=np.float32)
             steps = np.zeros(n_workers, dtype=np.int64)
+            noshoot_cnt = np.zeros(n_workers, dtype=np.int64)
+            move_pairs = np.zeros(n_workers, dtype=np.int64)
+            move_flips = np.zeros(n_workers, dtype=np.int64)
             prev_moves: list[int | None] = [None] * n_workers
             prev_shoots: list[int | None] = [None] * n_workers
             hidden = policy.init_hidden(n_workers, dev)
@@ -180,8 +183,16 @@ def evaluate_clear_rooms(
                 next_raws, next_snaps = unpack_batch_snapshots(vec_obs)
 
                 for i, _r, term, trunc, info in ready:
-                    prev_moves[i] = int(moves[i])
-                    prev_shoots[i] = int(shoots[i])
+                    m_i = int(moves[i])
+                    s_i = int(shoots[i])
+                    if s_i == 0:
+                        noshoot_cnt[i] += 1
+                    if prev_moves[i] is not None:
+                        move_pairs[i] += 1
+                        if m_i != prev_moves[i]:
+                            move_flips[i] += 1
+                    prev_moves[i] = m_i
+                    prev_shoots[i] = s_i
                     steps[i] += 1
                     ns = next_snaps[i]
                     hp_now = _player_hp(ns)
@@ -204,6 +215,8 @@ def evaluate_clear_rooms(
                             "timeout": bool(not cleared and not dead and not room_changed),
                             "steps": int(steps[i]),
                             "hurt": round(float(hurts[i]), 2),
+                            "move_flip_rate": round(float(move_flips[i]) / max(1, int(move_pairs[i])), 4),
+                            "noshoot_frac": round(float(noshoot_cnt[i]) / max(1, int(steps[i])), 4),
                         }
                     raws[i] = next_raws[i]
                     snaps[i] = ns
@@ -224,6 +237,8 @@ def evaluate_clear_rooms(
         "mean_hurt": round(float(np.mean([r["hurt"] for r in records])), 3) if records else 0.0,
         "mean_steps": round(float(np.mean([r["steps"] for r in records])), 1) if records else 0.0,
         "clear_steps_mean": round(float(np.mean(clr_steps)), 1) if clr_steps else None,
+        "mean_move_flip_rate": round(float(np.mean([r["move_flip_rate"] for r in records])), 4) if records else 0.0,
+        "mean_noshoot_frac": round(float(np.mean([r["noshoot_frac"] for r in records])), 4) if records else 0.0,
         "records": records,
     }
 
@@ -697,31 +712,59 @@ def evaluate_obstacle_and_fire_probes(
     device: str | torch.device = "cuda",
 ) -> dict[str, Any]:
     """Counterfactual diagnostics matching real-machine failure probes:
-      1. rock_wall_3cell: 3-cell rock wall placed strictly between player and enemy (should alter move/shoot)
-      2. pit_3cell: 3-cell pit between player and enemy (does NOT block tears; los_clear stays 1)
-      3. adjacent_fire_type33: lit fireplace (type=33, cdmg=1.0, npc_flags=0) 1 cell to player's right
+      1. rock_wall_3cell: 3-cell rock wall between player and enemy (should detour & reduce rock-shooting)
+      2. pit_3cell: 3-cell pit between player and enemy (does NOT block tears; ortho lane stays clear)
+      3. adjacent_fire_type33: REAL AB+ lit fireplace (type=33, cdmg=1.0, kind=npc, npc_flags=1) 1 cell right
+      4. single_rock_1cell: single isolated rock between player and enemy (speedrun/steady decisive routing)
+      5. diagonal_off_axis: off-axis Gaper (dx=+140, dy=+100) testing axis alignment & selective shooting
+      6. gaper_range_engagement: single Gaper at 180px & 320px (>260px tear range) in steady vs speedrun
+      7. crowded_6_enemies_kiting: 6 Gapers in a 1x2 large room testing corner-retreat vs circular kiting
     """
     dev = torch.device(device)
     policy = policy.to(dev).eval()
 
     gw, gh = 15, 9
 
-    def _base_frame(px_c: int, py_r: int) -> tuple[np.ndarray, np.ndarray]:
+    def _base_frame(px_c: int, py_r: int, *, room_w: int = gw, room_h: int = gh) -> tuple[np.ndarray, np.ndarray]:
         canvas = np.zeros((V3.CANVAS_H, V3.CANVAS_W, V3.ROOM_WORDS), dtype=np.float32)
-        canvas[1 : gh - 1, 1 : gw - 1, 0] = 1.0  # inside=1
+        canvas[1 : room_h - 1, 1 : room_w - 1, 0] = 1.0  # inside=1
         P = np.zeros((1, V3.PF), dtype=np.float32)
         px, py = cell_center(px_c, py_r)
         P[0, V3.col(V3.P_COLS, "x")] = px
         P[0, V3.col(V3.P_COLS, "y")] = py
         P[0, V3.col(V3.P_COLS, "hearts")] = 6.0
         P[0, V3.col(V3.P_COLS, "max_hearts")] = 6.0
-        P[0, V3.col(V3.P_COLS, "grid_w")] = gw
-        P[0, V3.col(V3.P_COLS, "grid_h")] = gh
+        P[0, V3.col(V3.P_COLS, "damage")] = 3.5
+        P[0, V3.col(V3.P_COLS, "max_fire_delay")] = 10.0
+        P[0, V3.col(V3.P_COLS, "shot_speed")] = 1.0
+        P[0, V3.col(V3.P_COLS, "range")] = 260.0
+        P[0, V3.col(V3.P_COLS, "move_speed")] = 1.0
+        P[0, V3.col(V3.P_COLS, "grid_w")] = room_w
+        P[0, V3.col(V3.P_COLS, "grid_h")] = room_h
         P[0, V3.col(V3.P_COLS, "controls")] = 1.0
         return P, canvas
 
-    def _run_probe(P: np.ndarray, canvas: np.ndarray, E: np.ndarray) -> tuple[torch.Tensor, torch.Tensor, Any]:
-        enc = encode_v3_dict({"P": P, "canvas": canvas, "E": E})
+    def _make_gapers(coords: Sequence[tuple[float, float]]) -> np.ndarray:
+        E = np.zeros((len(coords), V3.EF), dtype=np.float32)
+        for i, (ex, ey) in enumerate(coords):
+            E[i, V3.col(V3.E_COLS, "type")] = 10
+            E[i, V3.col(V3.E_COLS, "x")] = ex
+            E[i, V3.col(V3.E_COLS, "y")] = ey
+            E[i, V3.col(V3.E_COLS, "size")] = 13.0
+            E[i, V3.col(V3.E_COLS, "cdmg")] = 1.0
+            E[i, V3.col(V3.E_COLS, "kind")] = V3.ENTITY_KIND["npc"]
+            E[i, V3.col(V3.E_COLS, "npc_flags")] = 1 | 2 | 8
+        return E
+
+    def _run_probe(
+        P: np.ndarray,
+        canvas: np.ndarray,
+        E: np.ndarray,
+        *,
+        style: CombatStyle = CombatStyle.STEADY,
+    ) -> tuple[torch.Tensor, torch.Tensor, Any]:
+        goal = GoalIntent(kind=GoalKind.CLEAR, style=style)
+        enc = encode_v3_dict({"P": P, "canvas": canvas, "E": E}, goal=goal, style=style)
         obs_t = {
             "player": torch.as_tensor(enc.player, dtype=torch.float32, device=dev).unsqueeze(0),
             "canvas": torch.as_tensor(enc.canvas, dtype=torch.float32, device=dev).unsqueeze(0),
@@ -741,30 +784,28 @@ def evaluate_obstacle_and_fire_probes(
     def _tv(p: torch.Tensor, q: torch.Tensor) -> float:
         return round(float(0.5 * (p - q).abs().sum().item()), 4)
 
-    # Probe 1 & 2: Player at (5, 4), Gaper at (9, 4); compare open vs 3-cell rock wall vs 3-cell pit at col=7
+    # Probe 1, 2 & 4: Player at (5, 4), Gaper at (9, 4); compare open vs 3-cell rock vs 1-cell rock vs 3-cell pit
     P_obs, c_open = _base_frame(5, 4)
-    E_gaper = np.zeros((1, V3.EF), dtype=np.float32)
-    ex, ey = cell_center(9, 4)
-    E_gaper[0, V3.col(V3.E_COLS, "type")] = 10
-    E_gaper[0, V3.col(V3.E_COLS, "x")] = ex
-    E_gaper[0, V3.col(V3.E_COLS, "y")] = ey
-    E_gaper[0, V3.col(V3.E_COLS, "size")] = 13.0
-    E_gaper[0, V3.col(V3.E_COLS, "cdmg")] = 1.0
-    E_gaper[0, V3.col(V3.E_COLS, "kind")] = V3.ENTITY_KIND["npc"]
-    E_gaper[0, V3.col(V3.E_COLS, "npc_flags")] = 1 | 2 | 8
+    E_gaper = _make_gapers([cell_center(9, 4)])
 
     c_rock = c_open.copy()
     for r in (3, 4, 5):
         c_rock[r, 7, 0] = float(1 | (2 << 1) | (1 << 4))  # inside + solid rock
+    c_rock1 = c_open.copy()
+    c_rock1[4, 7, 0] = float(1 | (2 << 1) | (1 << 4))     # single isolated rock at (7, 4)
     c_pit = c_open.copy()
     for r in (3, 4, 5):
         c_pit[r, 7, 0] = float(1 | (1 << 5))  # inside + pit (does not block tears)
 
-    m_open, s_open, enc_open = _run_probe(P_obs, c_open, E_gaper)
-    m_rock, s_rock, enc_rock = _run_probe(P_obs, c_rock, E_gaper)
-    m_pit, s_pit, enc_pit = _run_probe(P_obs, c_pit, E_gaper)
+    m_open, s_open, enc_open = _run_probe(P_obs, c_open, E_gaper, style=CombatStyle.STEADY)
+    m_rock, s_rock, enc_rock = _run_probe(P_obs, c_rock, E_gaper, style=CombatStyle.STEADY)
+    m_pit, s_pit, enc_pit = _run_probe(P_obs, c_pit, E_gaper, style=CombatStyle.STEADY)
 
-    # Probe 3: Player at (6, 4), compare open vs adjacent lit fireplace (type=33, cdmg=1.0) at (7, 4)
+    m_open_spd, s_open_spd, _ = _run_probe(P_obs, c_open, E_gaper, style=CombatStyle.SPEEDRUN)
+    m_rock1_spd, s_rock1_spd, enc_rock1 = _run_probe(P_obs, c_rock1, E_gaper, style=CombatStyle.SPEEDRUN)
+    m_rock1_std, s_rock1_std, _ = _run_probe(P_obs, c_rock1, E_gaper, style=CombatStyle.STEADY)
+
+    # Probe 3: Player at (6, 4), compare open vs REAL AB+ lit fireplace (type=33, cdmg=1.0, npc_flags=1) at (7, 4)
     P_fire, c_empty = _base_frame(6, 4)
     E_none = np.zeros((0, V3.EF), dtype=np.float32)
     E_fire = np.zeros((1, V3.EF), dtype=np.float32)
@@ -775,10 +816,39 @@ def evaluate_obstacle_and_fire_probes(
     E_fire[0, V3.col(V3.E_COLS, "size")] = 16.0
     E_fire[0, V3.col(V3.E_COLS, "cdmg")] = 1.0
     E_fire[0, V3.col(V3.E_COLS, "kind")] = V3.ENTITY_KIND["npc"]
-    E_fire[0, V3.col(V3.E_COLS, "npc_flags")] = 0  # non-enemy fireplace
+    E_fire[0, V3.col(V3.E_COLS, "npc_flags")] = 1  # real AB+ engine IsEnemy=true signature!
 
     m_nofire, s_nofire, _ = _run_probe(P_fire, c_empty, E_none)
     m_fire, s_fire, enc_fire = _run_probe(P_fire, c_empty, E_fire)
+
+    # Probe 5: Diagonal off-axis Gaper (dx=+140, dy=+100) -> no cardinal lane hits
+    P_diag, c_diag = _base_frame(4, 3)
+    px_d, py_d = float(P_diag[0, V3.col(V3.P_COLS, "x")]), float(P_diag[0, V3.col(V3.P_COLS, "y")])
+    E_diag = _make_gapers([(px_d + 140.0, py_d + 100.0)])
+    m_diag_std, s_diag_std, enc_diag = _run_probe(P_diag, c_diag, E_diag, style=CombatStyle.STEADY)
+    m_diag_spd, s_diag_spd, _ = _run_probe(P_diag, c_diag, E_diag, style=CombatStyle.SPEEDRUN)
+
+    # Probe 6: Single Gaper engagement at 180px (in-range) and 320px (>260px range) in steady vs speedrun
+    P_rng, c_rng = _base_frame(3, 4)
+    px_r, py_r = float(P_rng[0, V3.col(V3.P_COLS, "x")]), float(P_rng[0, V3.col(V3.P_COLS, "y")])
+    E_180 = _make_gapers([(px_r + 180.0, py_r)])
+    E_320 = _make_gapers([(px_r + 320.0, py_r)])
+    m_180_std, s_180_std, _ = _run_probe(P_rng, c_rng, E_180, style=CombatStyle.STEADY)
+    m_180_spd, s_180_spd, _ = _run_probe(P_rng, c_rng, E_180, style=CombatStyle.SPEEDRUN)
+    m_320_std, s_320_std, enc_320 = _run_probe(P_rng, c_rng, E_320, style=CombatStyle.STEADY)
+    m_320_spd, s_320_spd, _ = _run_probe(P_rng, c_rng, E_320, style=CombatStyle.SPEEDRUN)
+
+    # Probe 7: Crowded 6-enemy 1x2 large room (player at (5, 7) near left wall, 6 Gapers pushing from right)
+    P_cr, c_cr = _base_frame(5, 7, room_w=15, room_h=16)
+    E_cr = _make_gapers([
+        cell_center(8, 6), cell_center(9, 7), cell_center(8, 8),
+        cell_center(10, 5), cell_center(10, 9), cell_center(11, 7),
+    ])
+    m_cr_std, _, _ = _run_probe(P_cr, c_cr, E_cr, style=CombatStyle.STEADY)
+    m_cr_spd, _, _ = _run_probe(P_cr, c_cr, E_cr, style=CombatStyle.SPEEDRUN)
+
+    def _prob_sum(dist: torch.Tensor, idxs: Sequence[int]) -> float:
+        return round(float(sum(dist[i].item() for i in idxs)), 4)
 
     return {
         "rock_wall_3cell": {
@@ -786,26 +856,97 @@ def evaluate_obstacle_and_fire_probes(
             "shoot_tv": _tv(s_open, s_rock),
             "open_los_clear": float(enc_open.entities[0, 28]),
             "rock_los_clear": float(enc_rock.entities[0, 28]),
+            "open_ortho_hit_right": float(enc_open.player[25]),
+            "rock_ortho_hit_right": float(enc_rock.player[25]),
             "open_aim_label": int(enc_open.aim_label),
             "rock_aim_label": int(enc_rock.aim_label),
             "open_shoot_right_prob": round(float(s_open[2].item()), 4),
             "rock_shoot_right_prob": round(float(s_rock[2].item()), 4),
+            "rock_noshoot_prob": round(float(s_rock[0].item()), 4),
             "open_greedy": [int(m_open.argmax().item()), int(s_open.argmax().item())],
             "rock_greedy": [int(m_rock.argmax().item()), int(s_rock.argmax().item())],
+        },
+        "single_rock_1cell": {
+            "speedrun_move_tv": _tv(m_open_spd, m_rock1_spd),
+            "speedrun_shoot_tv": _tv(s_open_spd, s_rock1_spd),
+            "ortho_hit_right": float(enc_rock1.player[25]),
+            "aim_label": int(enc_rock1.aim_label),
+            "speedrun_stay_prob": round(float(m_rock1_spd[0].item()), 4),
+            "speedrun_shoot_right_prob": round(float(s_rock1_spd[2].item()), 4),
+            "speedrun_noshoot_prob": round(float(s_rock1_spd[0].item()), 4),
+            "speedrun_greedy": [int(m_rock1_spd.argmax().item()), int(s_rock1_spd.argmax().item())],
+            "steady_stay_prob": round(float(m_rock1_std[0].item()), 4),
+            "steady_shoot_right_prob": round(float(s_rock1_std[2].item()), 4),
+            "steady_noshoot_prob": round(float(s_rock1_std[0].item()), 4),
+            "steady_greedy": [int(m_rock1_std.argmax().item()), int(s_rock1_std.argmax().item())],
         },
         "pit_3cell": {
             "move_tv": _tv(m_open, m_pit),
             "shoot_tv": _tv(s_open, s_pit),
             "pit_los_clear": float(enc_pit.entities[0, 28]),
+            "pit_ortho_hit_right": float(enc_pit.player[25]),
             "pit_aim_label": int(enc_pit.aim_label),
+            "pit_shoot_right_prob": round(float(s_pit[2].item()), 4),
         },
         "adjacent_fire_type33": {
             "move_tv": _tv(m_nofire, m_fire),
             "shoot_tv": _tv(s_nofire, s_fire),
             "fire_env_hazard_flag": float(enc_fire.entities[0, 29]),
+            "fire_is_enemy_flag": float(enc_fire.entities[0, 12]),
             "fire_canvas_hazard": float(enc_fire.canvas[4, 4, 7]),
+            "fire_canvas_enemy": float(enc_fire.canvas[10, 4, 7]),
             "nofire_greedy": [int(m_nofire.argmax().item()), int(s_nofire.argmax().item())],
             "fire_greedy": [int(m_fire.argmax().item()), int(s_fire.argmax().item())],
+        },
+        "diagonal_off_axis": {
+            "ortho_hit_any": float(enc_diag.player[24:28].max()),
+            "aim_label": int(enc_diag.aim_label),
+            "steady_noshoot_prob": round(float(s_diag_std[0].item()), 4),
+            "steady_retreat_left_prob": _prob_sum(m_diag_std, (6, 7, 8)),
+            "steady_align_prob": _prob_sum(m_diag_std, (3, 4, 5)),
+            "steady_greedy": [int(m_diag_std.argmax().item()), int(s_diag_std.argmax().item())],
+            "speedrun_noshoot_prob": round(float(s_diag_spd[0].item()), 4),
+            "speedrun_align_prob": _prob_sum(m_diag_spd, (3, 4, 5)),
+            "speedrun_greedy": [int(m_diag_spd.argmax().item()), int(s_diag_spd.argmax().item())],
+        },
+        "gaper_range_engagement": {
+            "dist_180_speedrun": {
+                "approach_right_prob": _prob_sum(m_180_spd, (2, 3, 4)),
+                "retreat_left_prob": _prob_sum(m_180_spd, (6, 7, 8)),
+                "stay_prob": round(float(m_180_spd[0].item()), 4),
+                "shoot_right_prob": round(float(s_180_spd[2].item()), 4),
+                "greedy": [int(m_180_spd.argmax().item()), int(s_180_spd.argmax().item())],
+            },
+            "dist_180_steady": {
+                "approach_right_prob": _prob_sum(m_180_std, (2, 3, 4)),
+                "retreat_left_prob": _prob_sum(m_180_std, (6, 7, 8)),
+                "stay_prob": round(float(m_180_std[0].item()), 4),
+                "shoot_right_prob": round(float(s_180_std[2].item()), 4),
+                "greedy": [int(m_180_std.argmax().item()), int(s_180_std.argmax().item())],
+            },
+            "dist_320_speedrun": {
+                "ortho_hit_right": float(enc_320.player[25]),
+                "approach_right_prob": _prob_sum(m_320_spd, (2, 3, 4)),
+                "retreat_left_prob": _prob_sum(m_320_spd, (6, 7, 8)),
+                "stay_prob": round(float(m_320_spd[0].item()), 4),
+                "noshoot_prob": round(float(s_320_spd[0].item()), 4),
+                "greedy": [int(m_320_spd.argmax().item()), int(s_320_spd.argmax().item())],
+            },
+            "dist_320_steady": {
+                "approach_right_prob": _prob_sum(m_320_std, (2, 3, 4)),
+                "retreat_left_prob": _prob_sum(m_320_std, (6, 7, 8)),
+                "stay_prob": round(float(m_320_std[0].item()), 4),
+                "noshoot_prob": round(float(s_320_std[0].item()), 4),
+                "greedy": [int(m_320_std.argmax().item()), int(s_320_std.argmax().item())],
+            },
+        },
+        "crowded_6_enemies_kiting": {
+            "steady_retreat_left_prob": _prob_sum(m_cr_std, (6, 7, 8)),
+            "steady_tangential_prob": _prob_sum(m_cr_std, (1, 2, 4, 5)),
+            "steady_greedy_move": int(m_cr_std.argmax().item()),
+            "speedrun_retreat_left_prob": _prob_sum(m_cr_spd, (6, 7, 8)),
+            "speedrun_tangential_prob": _prob_sum(m_cr_spd, (1, 2, 4, 5)),
+            "speedrun_greedy_move": int(m_cr_spd.argmax().item()),
         },
     }
 

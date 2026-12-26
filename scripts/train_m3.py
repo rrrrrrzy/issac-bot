@@ -28,25 +28,28 @@ def main() -> None:
         default="0.0:1.0",
         help="Stepped Boss/Miniboss HP curriculum, e.g. '0.0:0.25,0.25:0.55,0.55:1.0'",
     )
-    parser.add_argument("--w-normal-1x1", type=float, default=0.16)
-    parser.add_argument("--w-normal-large", type=float, default=0.16)
-    parser.add_argument("--w-normal-narrow", type=float, default=0.08)
-    parser.add_argument("--w-normal-lshape", type=float, default=0.08)
-    parser.add_argument("--w-normal-crowded", type=float, default=0.10)
-    parser.add_argument("--w-boss", type=float, default=0.22)
-    parser.add_argument("--w-miniboss", type=float, default=0.14)
+    parser.add_argument("--w-normal-1x1", type=float, default=0.10)
+    parser.add_argument("--w-normal-large", type=float, default=0.12)
+    parser.add_argument("--w-normal-narrow", type=float, default=0.06)
+    parser.add_argument("--w-normal-lshape", type=float, default=0.06)
+    parser.add_argument("--w-normal-crowded", type=float, default=0.14)
+    parser.add_argument("--w-normal-obstacle", type=float, default=0.10)
+    parser.add_argument("--w-normal-fire", type=float, default=0.08)
+    parser.add_argument("--w-boss", type=float, default=0.18)
+    parser.add_argument("--w-miniboss", type=float, default=0.10)
     parser.add_argument("--w-cleared", type=float, default=0.06)
     parser.add_argument("--stats-rand-prob", type=float, default=0.35, help="Probability of randomizing base stats via AbpSetStats")
-    parser.add_argument("--low-hp-start-prob", type=float, default=0.35, help="Probability of low-HP (2..5 half-hearts) start in normal rooms")
+    parser.add_argument("--low-hp-start-prob", type=float, default=0.20, help="Probability of low-HP (2..5 half-hearts) start in normal rooms")
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--lr-final", type=float, default=3e-5)
     parser.add_argument("--ent-coef", type=float, default=0.015)
     parser.add_argument("--ent-coef-final", type=float, default=0.004)
-    parser.add_argument("--aux-aim-coef", type=float, default=0.12)
+    parser.add_argument("--aux-aim-coef", type=float, default=0.10)
     parser.add_argument("--aux-nav-coef", type=float, default=0.25)
     parser.add_argument("--ppo-epochs", type=int, default=4)
     parser.add_argument("--minibatch-chunks", type=int, default=32)
     parser.add_argument("--hidden-dim", type=int, default=256)
+    parser.add_argument("--n-queries", type=int, default=8)
     parser.add_argument("--port", type=int, default=28620)
     parser.add_argument("--seed", type=int, default=103)
     parser.add_argument("--device", type=str, default="cuda")
@@ -72,6 +75,8 @@ def main() -> None:
             "normal_narrow": args.w_normal_narrow,
             "normal_lshape": args.w_normal_lshape,
             "normal_crowded": args.w_normal_crowded,
+            "normal_obstacle": args.w_normal_obstacle,
+            "normal_fire": args.w_normal_fire,
             "boss": args.w_boss,
             "miniboss": args.w_miniboss,
             "cleared_obstacle": args.w_cleared,
@@ -88,6 +93,7 @@ def main() -> None:
         ppo_epochs=args.ppo_epochs,
         minibatch_chunks=args.minibatch_chunks,
         hidden_dim=args.hidden_dim,
+        n_queries=args.n_queries,
         port=args.port,
         seed=args.seed,
         device=args.device,

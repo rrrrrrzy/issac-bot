@@ -21,8 +21,9 @@ from isaac_bridge.disk_state import DiskState, Tape
 from isaac_bridge.env import BridgeError
 from isaac_bridge.runtime import launch
 
-# Moveable TNT (type 292) alone does not constitute a combat enemy
-_NON_COMBAT_ENEMY_TYPES = {292}
+# Fireplaces (type 33) and Movable TNT (type 292) alone do not constitute combat enemies
+_NON_COMBAT_ENEMY_TYPES = {33, 292}
+_ROCK_GRID_TYPES = {2, 3, 4, 5, 6, 11, 12, 22}
 
 
 @dataclass(frozen=True)
@@ -40,6 +41,8 @@ class RoomSpec:
     enemy_types: tuple[int, ...]
     split: str     # "train" | "eval"
     shape: int = 1  # AB+ room shape (1=1x1, 2/3=narrow, 4..8=2x1/1x2/2x2, 9..12=L-shape)
+    rock_count: int = 0
+    has_fireplace: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -60,6 +63,8 @@ class RoomSpec:
             enemy_types=tuple(int(x) for x in raw.get("enemy_types", ())),
             split=str(raw.get("split", "train")),
             shape=int(raw.get("shape", 1)),
+            rock_count=int(raw.get("rock_count", 0)),
+            has_fireplace=bool(raw.get("has_fireplace", False)),
         )
 
 
@@ -71,11 +76,14 @@ class RoomCatalog:
         self.by_category: dict[str, list[RoomSpec]] = defaultdict(list)
         for r in self.rooms:
             self.by_category[r.category].append(r)
-        # Fine-grained sub-pools for narrow (shape 2/3), L-shape (shape 9..12), and crowded rooms
+        # Fine-grained sub-pools for narrow, L-shape, crowded, scattered-rock, and fireplace rooms
         normal_all = self.by_category.get("normal_1x1", []) + self.by_category.get("normal_large", [])
         self.narrow_rooms: list[RoomSpec] = [r for r in normal_all if r.shape in (2, 3)]
         self.lshape_rooms: list[RoomSpec] = [r for r in normal_all if r.shape in (9, 10, 11, 12)]
         self.crowded_rooms: list[RoomSpec] = [r for r in normal_all if r.enemy_count >= 5]
+        scattered = [r for r in normal_all if 1 <= r.rock_count <= 12]
+        self.obstacle_rooms: list[RoomSpec] = scattered if scattered else [r for r in normal_all if r.rock_count >= 1]
+        self.fire_rooms: list[RoomSpec] = [r for r in normal_all if r.has_fireplace]
 
     def __len__(self) -> int:
         return len(self.rooms)
@@ -109,11 +117,15 @@ class RoomCatalog:
           - `"normal_narrow"`: samples from narrow rooms (shape 2/3)
           - `"normal_lshape"`: samples from L-shaped large rooms (shape 9..12)
           - `"normal_crowded"`: samples from crowded multi-enemy rooms (enemy_count >= 5)
+          - `"normal_obstacle"`: samples from single/scattered rock obstacle rooms (1..12 rocks)
+          - `"normal_fire"`: samples from combat rooms containing lit fireplaces (type=33)
         """
         special_pools = {
             "normal_narrow": self.narrow_rooms,
             "normal_lshape": self.lshape_rooms,
             "normal_crowded": self.crowded_rooms,
+            "normal_obstacle": self.obstacle_rooms,
+            "normal_fire": self.fire_rooms,
         }
         keys: list[str] = []
         probs: list[float] = []
@@ -254,9 +266,12 @@ def build_real_room_catalog(
     for item in raw_rooms.get("normal", []):
         if item.get("clear"):
             continue
-        enemies = [e for e in item.get("enemies", []) if int(e["type"]) not in _NON_COMBAT_ENEMY_TYPES]
+        raw_enemies = item.get("enemies", [])
+        has_fire = any(int(e["type"]) == 33 for e in raw_enemies)
+        enemies = [e for e in raw_enemies if int(e["type"]) not in _NON_COMBAT_ENEMY_TYPES]
         if not enemies:
             continue
+        rock_cnt = sum(1 for gk in item.get("grid_kinds", []) if gk and int(gk[0]) in _ROCK_GRID_TYPES)
         gw, gh = int(item.get("gw", 15)), int(item.get("gh", 9))
         cat = "normal_1x1" if (gw <= 15 and gh <= 9) else "normal_large"
         v = int(item["variant"])
@@ -272,6 +287,8 @@ def build_real_room_catalog(
                 "enemy_count": len(enemies),
                 "enemy_types": sorted({int(e["type"]) for e in enemies}),
                 "shape": int(item.get("shape", 1)),
+                "rock_count": rock_cnt,
+                "has_fireplace": has_fire,
             }
         )
 

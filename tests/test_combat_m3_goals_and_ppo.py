@@ -13,6 +13,7 @@ from combat.goals import (
     bfs_distance_map,
     compute_nav_label,
     geodesic_distance_px,
+    move_smoothness_penalty,
 )
 from combat.obs_encoder import (
     CANVAS_CHANNELS,
@@ -192,8 +193,8 @@ def test_goal_tracker_hold_and_mid_episode_switch_without_goto_door():
 
 def test_room_catalog_roundtrip_and_weighted_sampling(tmp_path: Path):
     specs = [
-        RoomSpec("normal_1", "normal_1x1", "goto d.1", 1, "n1", 15, 9, 2, (10,), "train", shape=2),
-        RoomSpec("normal_2", "normal_large", "goto d.2", 2, "n2", 28, 16, 6, (10, 12), "train", shape=9),
+        RoomSpec("normal_1", "normal_1x1", "goto d.1", 1, "n1", 15, 9, 2, (10,), "train", shape=2, rock_count=4, has_fireplace=True),
+        RoomSpec("normal_2", "normal_large", "goto d.2", 2, "n2", 28, 16, 6, (10, 12), "train", shape=9, rock_count=0, has_fireplace=False),
         RoomSpec("boss_2011", "boss", "goto s.boss.2011", 2011, "Duke", 15, 9, 1, (67,), "train", shape=1),
         RoomSpec("miniboss_2000", "miniboss", "goto s.miniboss.2000", 2000, "Wrath", 15, 9, 1, (48,), "eval", shape=1),
     ]
@@ -216,42 +217,53 @@ def test_room_catalog_roundtrip_and_weighted_sampling(tmp_path: Path):
     assert spec_l.shape == 9
     spec_cr, _ = train_cat.sample_weighted(rng, {"normal_crowded": 1.0})
     assert spec_cr.enemy_count >= 5
+    spec_obs, _ = train_cat.sample_weighted(rng, {"normal_obstacle": 1.0})
+    assert spec_obs.rock_count >= 1
+    spec_fire, _ = train_cat.sample_weighted(rng, {"normal_fire": 1.0})
+    assert spec_fire.has_fireplace is True
 
 
 def test_m3_warmstart_ppo_update_and_enemy_variant_sensitivity(tmp_path: Path):
     torch.manual_seed(99)
-    # Test cross-architecture warm-start from legacy (10-ch canvas, 28-dim entity, anim_emb, no local_crop)
-    legacy_policy = CombatPolicy(
+    # Test cross-architecture warm-start from v5 (n_queries=4, player_dim=24, entity_num_dim=30) -> v6 (n_queries=8, 32, 31)
+    v5_policy = CombatPolicy(
         PolicyConfig(
             hidden_dim=64,
             entity_dim=32,
+            n_queries=4,
             use_gru=True,
-            use_aux_nav=False,
-            use_anim_emb=True,
-            use_local_crop=False,
-            canvas_channels=10,
-            entity_num_dim=28,
+            use_aux_nav=True,
+            use_anim_emb=False,
+            use_local_crop=True,
+            player_dim=24,
+            canvas_channels=13,
+            entity_num_dim=30,
         )
     )
-    legacy_opt = torch.optim.Adam(legacy_policy.parameters(), lr=1e-3)
-    legacy_ckpt = save_checkpoint(
-        tmp_path / "m3_legacy.pt",
-        policy=legacy_policy,
-        optimizer=legacy_opt,
+    v5_opt = torch.optim.Adam(v5_policy.parameters(), lr=1e-3)
+    v5_ckpt = save_checkpoint(
+        tmp_path / "m3_v5.pt",
+        policy=v5_policy,
+        optimizer=v5_opt,
         cfg=PPOConfig(hidden_dim=64, entity_dim=32, device="cpu"),
         global_steps=1000,
         update_idx=10,
         metrics={"clear_rate": 0.8},
     )
 
-    m3_policy = CombatPolicy(PolicyConfig(hidden_dim=64, entity_dim=32, use_gru=True, use_aux_nav=True))
+    m3_policy = CombatPolicy(PolicyConfig(hidden_dim=64, entity_dim=32, n_queries=8, use_gru=True, use_aux_nav=True))
     assert m3_policy.anim_emb is None and m3_policy.local_cnn is not None
-    ws = load_warmstart_weights(m3_policy, legacy_ckpt, torch.device("cpu"))
-    assert "canvas_cnn.0.weight" in ws["_warmstart_info"]["adapted_keys"]
+    ws = load_warmstart_weights(m3_policy, v5_ckpt, torch.device("cpu"))
+    assert "player_enc.0.weight" in ws["_warmstart_info"]["adapted_keys"]
+    assert "queries" in ws["_warmstart_info"]["adapted_keys"]
     assert "entity_enc.0.weight" in ws["_warmstart_info"]["adapted_keys"]
     assert "fusion.0.weight" in ws["_warmstart_info"]["adapted_keys"]
     assert m3_policy.aux_nav_head is not None
-    torch.testing.assert_close(m3_policy.move_head.weight, legacy_policy.move_head.weight)
+    torch.testing.assert_close(m3_policy.move_head.weight, v5_policy.move_head.weight)
+    # Verify exact block alignment of prev_action+goal in player_enc.0 and local_feat in fusion.0
+    torch.testing.assert_close(m3_policy.player_enc[0].weight[:, 32:54], v5_policy.player_enc[0].weight[:, 24:46])
+    torch.testing.assert_close(m3_policy.queries[:4], v5_policy.queries)
+    torch.testing.assert_close(m3_policy.fusion[0].weight[:, 128 + 8 * 32 + 128 :], v5_policy.fusion[0].weight[:, 128 + 4 * 32 + 128 :])
 
     m3_cfg = M3PPOConfig(
         num_envs=2,
@@ -308,12 +320,58 @@ def test_m3_warmstart_ppo_update_and_enemy_variant_sensitivity(tmp_path: Path):
     probes = evaluate_obstacle_and_fire_probes(m3_policy, device="cpu")
     assert probes["rock_wall_3cell"]["open_los_clear"] == 1.0
     assert probes["rock_wall_3cell"]["rock_los_clear"] == 0.0
+    assert probes["rock_wall_3cell"]["open_ortho_hit_right"] == 1.0
+    assert probes["rock_wall_3cell"]["rock_ortho_hit_right"] == 0.0
     assert probes["rock_wall_3cell"]["rock_aim_label"] == 0
     assert probes["rock_wall_3cell"]["move_tv"] > 0.0
+    assert probes["single_rock_1cell"]["ortho_hit_right"] == 0.0
+    assert probes["single_rock_1cell"]["aim_label"] == 0
     assert probes["pit_3cell"]["pit_los_clear"] == 1.0
+    assert probes["pit_3cell"]["pit_ortho_hit_right"] == 1.0
     assert probes["adjacent_fire_type33"]["fire_env_hazard_flag"] == 1.0
+    assert probes["adjacent_fire_type33"]["fire_is_enemy_flag"] == 0.0
     assert probes["adjacent_fire_type33"]["fire_canvas_hazard"] == 1.0
+    assert probes["adjacent_fire_type33"]["fire_canvas_enemy"] == 0.0
     assert probes["adjacent_fire_type33"]["move_tv"] > 0.0
+    assert probes["diagonal_off_axis"]["ortho_hit_any"] == 0.0
+    assert probes["gaper_range_engagement"]["dist_320_speedrun"]["ortho_hit_right"] == 0.0
+    assert "steady_tangential_prob" in probes["crowded_6_enemies_kiting"]
+
+
+def test_v6_smoothness_wasted_shot_dense_damage_and_out_of_range_shaping():
+    # Smooth 45-deg circular kiting is free; 90-deg turn lightly penalized; 180-deg reversal strongly penalized
+    assert move_smoothness_penalty(2, 3) == 0.0  # R -> UR (45 deg)
+    assert move_smoothness_penalty(3, 3) == 0.0  # R -> R
+    assert move_smoothness_penalty(1, 3) > 0.0   # R -> U (90 deg)
+    assert move_smoothness_penalty(7, 3) > move_smoothness_penalty(1, 3)  # R -> L (180 deg)
+
+    rng = np.random.default_rng(19)
+    cfg = GoalRewardConfig(p_mid_segment_switch=0.0)
+    s_fight = _make_snapshot(px_cell=(5, 4), room_clear=False, hearts=6.0)
+
+    tr = GoalEpisodeTracker(cfg)
+    tr.reset(s_fight, rng, forced_kind=GoalKind.CLEAR, forced_style=CombatStyle.SPEEDRUN)
+    # Valid shot along clear right lane -> zero shot penalty
+    r_ok = tr.step(
+        s_fight, s_fight, -0.002, False, False, {"events": 0}, rng,
+        move_action=3, prev_move_action=3, shoot_action=2,
+        ortho_lane_hit=[0.0, 1.0, 0.0, 0.0], ortho_clear_norm=[0.5, 0.8, 0.5, 0.5],
+    )
+    # Shooting straight into an adjacent rock (lane_hit=0, clear_norm=0.05) + 180-deg reversal
+    r_bad = tr.step(
+        s_fight, s_fight, -0.002, False, False, {"events": 0}, rng,
+        move_action=7, prev_move_action=3, shoot_action=2,
+        ortho_lane_hit=[0.0, 0.0, 0.0, 0.0], ortho_clear_norm=[0.5, 0.05, 0.5, 0.5],
+    )
+    assert r_bad.reward < r_ok.reward - (cfg.move_reverse_penalty + cfg.rock_shot_penalty) + 1e-5
+
+    # Dense enemy damage bonus amplifies native damage reward
+    r_dmg = tr.step(
+        s_fight, s_fight, 0.25 - 0.002, False, False, {"events": 0}, rng,
+        move_action=3, prev_move_action=3, shoot_action=2,
+        ortho_lane_hit=[0.0, 1.0, 0.0, 0.0], ortho_clear_norm=[0.5, 0.8, 0.5, 0.5],
+    )
+    assert r_dmg.reward > 0.25 + 0.25 * cfg.speedrun_damage_bonus_scale - 0.05
 
 
 def test_speedrun_vs_steady_clear_rewards_and_goal_encoding():

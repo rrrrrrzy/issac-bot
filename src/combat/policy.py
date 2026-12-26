@@ -33,12 +33,13 @@ LOCAL_CROP_SIZE = 2 * LOCAL_CROP_RADIUS + 1  # 7
 class PolicyConfig:
     hidden_dim: int = 256
     entity_dim: int = 96
-    n_queries: int = 4
+    n_queries: int = 8
     n_attn_heads: int = 4
     use_gru: bool = True
     use_aux_nav: bool = False
     use_anim_emb: bool = False
     use_local_crop: bool = True
+    player_dim: int = PLAYER_DIM
     canvas_channels: int = CANVAS_CHANNELS
     entity_num_dim: int = ENTITY_NUM_DIM
 
@@ -51,6 +52,7 @@ class PolicyConfig:
             "use_gru": self.use_gru,
             "use_anim_emb": self.use_anim_emb,
             "use_local_crop": self.use_local_crop,
+            "player_dim": self.player_dim,
             "canvas_channels": self.canvas_channels,
             "entity_num_dim": self.entity_num_dim,
         }
@@ -60,19 +62,23 @@ class PolicyConfig:
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, object]) -> "PolicyConfig":
-        # Backwards-compatible defaults for legacy M3 v2/v3/v4 checkpoints
-        is_legacy = "use_local_crop" not in raw and "canvas_channels" not in raw
+        # Backwards-compatible defaults for legacy M3 v2/v3/v4 and v5 checkpoints
+        is_legacy_v4 = "use_local_crop" not in raw and "canvas_channels" not in raw
+        is_legacy_v5 = (not is_legacy_v4) and ("player_dim" not in raw)
         return cls(
             hidden_dim=int(raw.get("hidden_dim", 256)),
             entity_dim=int(raw.get("entity_dim", 96)),
-            n_queries=int(raw.get("n_queries", 4)),
+            n_queries=int(raw.get("n_queries", 4 if (is_legacy_v4 or is_legacy_v5) else 8)),
             n_attn_heads=int(raw.get("n_attn_heads", 4)),
             use_gru=bool(raw.get("use_gru", True)),
             use_aux_nav=bool(raw.get("use_aux_nav", False)),
-            use_anim_emb=bool(raw.get("use_anim_emb", True if is_legacy else False)),
-            use_local_crop=bool(raw.get("use_local_crop", False if is_legacy else True)),
-            canvas_channels=int(raw.get("canvas_channels", 10 if is_legacy else CANVAS_CHANNELS)),
-            entity_num_dim=int(raw.get("entity_num_dim", 28 if is_legacy else ENTITY_NUM_DIM)),
+            use_anim_emb=bool(raw.get("use_anim_emb", True if is_legacy_v4 else False)),
+            use_local_crop=bool(raw.get("use_local_crop", False if is_legacy_v4 else True)),
+            player_dim=int(raw.get("player_dim", 24 if (is_legacy_v4 or is_legacy_v5) else PLAYER_DIM)),
+            canvas_channels=int(raw.get("canvas_channels", 10 if is_legacy_v4 else CANVAS_CHANNELS)),
+            entity_num_dim=int(
+                raw.get("entity_num_dim", 28 if is_legacy_v4 else (30 if is_legacy_v5 else ENTITY_NUM_DIM))
+            ),
         )
 
 
@@ -95,8 +101,9 @@ class CombatPolicy(nn.Module):
         nq = self.config.n_queries
 
         # Player + previous action + goal encoder
+        p_dim = self.config.player_dim
         self.player_enc = nn.Sequential(
-            nn.Linear(PLAYER_DIM + PREV_ACTION_DIM + GOAL_DIM, 128),
+            nn.Linear(p_dim + PREV_ACTION_DIM + GOAL_DIM, 128),
             nn.LayerNorm(128),
             nn.GELU(),
             nn.Linear(128, 128),
@@ -216,7 +223,8 @@ class CombatPolicy(nn.Module):
 
     def encode_frame(self, obs: Mapping[str, torch.Tensor]) -> torch.Tensor:
         """Encode flat batch of frames (N, ...) -> (N, hidden_dim)."""
-        player_in = torch.cat([obs["player"], obs["prev_action"], obs["goal"]], dim=-1)
+        player_vec = obs["player"][..., : self.config.player_dim]
+        player_in = torch.cat([player_vec, obs["prev_action"], obs["goal"]], dim=-1)
         p_feat = self.player_enc(player_in)
 
         ent_num = obs["entities"][..., : self.config.entity_num_dim]

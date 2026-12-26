@@ -24,9 +24,47 @@ from arbiter.stubs import GridNavigator, vector_to_move
 # Native IsaacEnv event flags (from isaac_bridge.tok_obs)
 EV_CLEARED = 1
 EV_EXPLORE = 2
+EV_BOSS = 4
+EV_EXIT = 8
+EV_ITEM = 16
 
 _CELL = float(V3.CELL)  # 40.0 px
 _NAV = GridNavigator()
+_INV_SQRT2 = 1.0 / math.sqrt(2.0)
+# Matches V3.MOVE: 0=STAY, 1=U, 2=UR, 3=R, 4=RD, 5=D, 6=DL, 7=L, 8=LU
+_MOVE_UNIT_VECS: tuple[tuple[float, float], ...] = (
+    (0.0, 0.0),
+    (0.0, -1.0),
+    (_INV_SQRT2, -_INV_SQRT2),
+    (1.0, 0.0),
+    (_INV_SQRT2, _INV_SQRT2),
+    (0.0, 1.0),
+    (-_INV_SQRT2, _INV_SQRT2),
+    (-1.0, 0.0),
+    (-_INV_SQRT2, -_INV_SQRT2),
+)
+
+
+def move_smoothness_penalty(
+    move: int | None,
+    prev_move: int | None,
+    *,
+    reverse_penalty: float = 0.007,
+    turn_penalty: float = 0.0025,
+) -> float:
+    """Penalize rapid directional reversals/jerks while keeping smooth 45-deg circular kiting free."""
+    if move is None or prev_move is None:
+        return 0.0
+    if move <= 0 or prev_move <= 0 or move == prev_move or move >= 9 or prev_move >= 9:
+        return 0.0
+    ux0, uy0 = _MOVE_UNIT_VECS[prev_move]
+    ux1, uy1 = _MOVE_UNIT_VECS[move]
+    dot = ux0 * ux1 + uy0 * uy1
+    if dot < -0.2:
+        return float(reverse_penalty)
+    if dot <= 0.1:
+        return float(turn_penalty)
+    return 0.0
 
 
 def bfs_distance_map(
@@ -255,23 +293,34 @@ class GoalRewardConfig:
     large_clear_bonus: float = 0.50
     escape_penalty: float = 0.60
 
-    # Global low-damage / multi-room survival shaping (discourages face-tanking trades in both styles)
-    base_extra_hurt_penalty: float = 0.35
+    # Global low-damage / multi-room survival shaping (kept light in speedrun, amplified in steady)
+    base_extra_hurt_penalty: float = 0.05
+
+    # M3 v6 combat quality shaping: smoothness, anti-rock/wasted shooting, dense DPS, corner kiting
+    move_reverse_penalty: float = 0.007
+    move_turn_penalty: float = 0.0025
+    rock_shot_penalty: float = 0.008
+    wasted_shot_penalty: float = 0.003
+    speedrun_damage_bonus_scale: float = 2.00
+    steady_damage_bonus_scale: float = 1.20
+    speedrun_out_of_range_penalty: float = 0.012
+    steady_out_of_range_penalty: float = 0.004
+    corner_trap_penalty: float = 0.008
 
     # Style-conditioned CLEAR reward shaping (steady vs speedrun)
     p_speedrun: float = 0.50
-    # Speedrun: stronger per-step clear time penalty + fast-clear completion bonus (capped safely below death cost)
-    speedrun_clear_step_penalty: float = 0.010
-    speedrun_boss_step_penalty: float = 0.005
-    speedrun_fast_clear_bonus: float = 0.80
+    # Speedrun: decisive tempo + strong fast-clear & damage rewards, without timid idling
+    speedrun_clear_step_penalty: float = 0.022
+    speedrun_boss_step_penalty: float = 0.008
+    speedrun_fast_clear_bonus: float = 1.40
     speedrun_no_hit_clear_bonus: float = 0.25
-    speedrun_fast_ref_steps: int = 120
+    speedrun_fast_ref_steps: int = 110
     speedrun_boss_fast_ref_steps: int = 560
-    # Steady: light step penalty + stronger hurt penalty + high zero/low-damage clear bonus
-    steady_clear_step_penalty: float = 0.002
-    steady_extra_hurt_penalty: float = 0.40
-    steady_no_hit_clear_bonus: float = 1.20
-    steady_low_hit_clear_bonus: float = 0.45
+    # Steady: moderate step penalty + strong hurt penalty + high zero/low-damage clear bonus
+    steady_clear_step_penalty: float = 0.005
+    steady_extra_hurt_penalty: float = 0.55
+    steady_no_hit_clear_bonus: float = 1.10
+    steady_low_hit_clear_bonus: float = 0.40
 
 
 @dataclass
@@ -518,6 +567,13 @@ class GoalEpisodeTracker:
         rng: np.random.Generator,
         *,
         episode_horizon: int = 340,
+        move_action: int | None = None,
+        shoot_action: int | None = None,
+        prev_move_action: int | None = None,
+        ortho_lane_hit: np.ndarray | tuple[float, ...] | list[float] | None = None,
+        ortho_clear_norm: np.ndarray | tuple[float, ...] | list[float] | None = None,
+        wall_dists_norm: tuple[float, float, float, float] | None = None,
+        player_range: float | None = None,
     ) -> GoalStepResult:
         """Compute M3 shaped reward, check goal completion/timeout, and handle mid-episode switches."""
         c = self.cfg
@@ -540,6 +596,20 @@ class GoalEpisodeTracker:
             and next_snap.room_id != prev_snap.room_id
         )
 
+        # Recover normalized enemy damage progress [0, 1] directly from IsaacEnv native_reward
+        base_events_r = (
+            (1.0 if cleared_ev else 0.0)
+            + (0.5 if explore_ev else 0.0)
+            + (2.0 if bool(events & EV_BOSS) else 0.0)
+            + (3.0 if bool(events & EV_EXIT) else 0.0)
+            + (0.5 if bool(events & EV_ITEM) else 0.0)
+        )
+        inferred_damage = (
+            float(np.clip(float(native_reward) + 0.75 * hurt_delta + 0.002 - base_events_r, 0.0, 1.0))
+            if (not death and not env_term and not env_trunc)
+            else 0.0
+        )
+
         reward = float(native_reward)
         if explore_ev:
             reward -= 0.5
@@ -550,11 +620,34 @@ class GoalEpisodeTracker:
         seg_steps = self.segment_steps
         seg_hurt = self.segment_hurt
 
-        # Both styles penalize face-tanking trades; Steady amplifies damage avoidance further
+        # Both styles penalize damage; Steady amplifies damage avoidance much more strongly than Speedrun
         if hurt_delta > 0.0:
             reward -= c.base_extra_hurt_penalty * hurt_delta
             if style == CombatStyle.STEADY:
                 reward -= c.steady_extra_hurt_penalty * hurt_delta
+
+        # Smoothness penalty against rapid directional jitter (smooth 45-deg circular kiting is unpenalized)
+        if not death and not env_term:
+            reward -= move_smoothness_penalty(
+                move_action,
+                prev_move_action,
+                reverse_penalty=c.move_reverse_penalty,
+                turn_penalty=c.move_turn_penalty,
+            )
+
+            # Penalize shooting straight into rocks/walls or spraying off-lane with no enemy in cardinal lane
+            if (
+                shoot_action is not None
+                and 1 <= shoot_action <= 4
+                and ortho_lane_hit is not None
+                and len(ortho_lane_hit) >= 4
+            ):
+                d_idx = shoot_action - 1
+                if float(ortho_lane_hit[d_idx]) < 0.5:
+                    if ortho_clear_norm is not None and len(ortho_clear_norm) >= 4 and float(ortho_clear_norm[d_idx]) < 0.20:
+                        reward -= c.rock_shot_penalty
+                    else:
+                        reward -= c.wasted_shot_penalty
 
         if death or env_term:
             return GoalStepResult(
@@ -581,6 +674,29 @@ class GoalEpisodeTracker:
                 reward -= c.speedrun_boss_step_penalty if is_boss_cat else c.speedrun_clear_step_penalty
             else:
                 reward -= c.steady_clear_step_penalty
+
+            # Dense damage-dealt bonus for non-boss rooms (Boss uses monotonic boss_hp shaping below)
+            if (not is_boss_cat) and inferred_damage > 0.005:
+                dmg_scale = c.speedrun_damage_bonus_scale if style == CombatStyle.SPEEDRUN else c.steady_damage_bonus_scale
+                reward += dmg_scale * inferred_damage
+
+            # Engagement & anti-corner-trap shaping during active combat
+            if next_snap.player is not None and next_snap.active_enemies:
+                p_next = next_snap.player
+                min_ed = min(math.hypot(e.x - p_next.x, e.y - p_next.y) for e in next_snap.active_enemies)
+                eff_r = player_range if (player_range is not None and player_range > 10.0) else 260.0
+                if min_ed > eff_r + 20.0 and inferred_damage <= 0.005:
+                    reward -= (
+                        c.speedrun_out_of_range_penalty
+                        if style == CombatStyle.SPEEDRUN
+                        else c.steady_out_of_range_penalty
+                    )
+                # Discourage backing into a corner when surrounded by 3+ enemies (encourages circular kiting)
+                if len(next_snap.active_enemies) >= 3 and wall_dists_norm is not None and min_ed < 180.0:
+                    min_h_px = min(float(wall_dists_norm[0]), float(wall_dists_norm[1])) * 520.0
+                    min_v_px = min(float(wall_dists_norm[2]), float(wall_dists_norm[3])) * 520.0
+                    if min_h_px < 56.0 and min_v_px < 56.0:
+                        reward -= c.corner_trap_penalty
 
             # Monotonic public boss_hp progress shaping (burrow/heal-safe) + anti-stall nudge
             if is_boss_cat and c.boss_damage_shaping_scale > 0.0:

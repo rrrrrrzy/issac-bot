@@ -43,13 +43,15 @@ from .room_catalog import GotoRoomSlot, RoomCatalog, RoomSpec
 
 def _default_category_weights() -> dict[str, float]:
     return {
-        "normal_1x1": 0.16,
-        "normal_large": 0.16,
-        "normal_narrow": 0.08,
-        "normal_lshape": 0.08,
-        "normal_crowded": 0.10,
-        "boss": 0.22,
-        "miniboss": 0.14,
+        "normal_1x1": 0.10,
+        "normal_large": 0.12,
+        "normal_narrow": 0.06,
+        "normal_lshape": 0.06,
+        "normal_crowded": 0.14,
+        "normal_obstacle": 0.10,
+        "normal_fire": 0.08,
+        "boss": 0.18,
+        "miniboss": 0.10,
         "cleared_obstacle": 0.06,
     }
 
@@ -126,7 +128,7 @@ class M3PPOConfig:
 
     # Domain randomization for multi-room/multi-floor generalization
     stats_rand_prob: float = 0.0
-    low_hp_start_prob: float = 0.35
+    low_hp_start_prob: float = 0.20
 
     # PPO optimization
     lr: float = 3e-4
@@ -138,7 +140,7 @@ class M3PPOConfig:
     vf_coef: float = 0.5
     ent_coef: float = 0.015
     ent_coef_final: float = 0.004
-    aux_aim_coef: float = 0.12
+    aux_aim_coef: float = 0.10
     aux_nav_coef: float = 0.25
     ppo_epochs: int = 4
     minibatch_chunks: int = 32
@@ -147,6 +149,7 @@ class M3PPOConfig:
     # Policy architecture
     hidden_dim: int = 256
     entity_dim: int = 96
+    n_queries: int = 8
     use_gru: bool = True
     use_aux_nav: bool = True
     use_anim_emb: bool = False
@@ -327,19 +330,50 @@ def load_warmstart_weights(
     device: torch.device,
 ) -> dict[str, Any]:
     """Warm-start CombatPolicy from an exact or legacy checkpoint by transferring all
-    matching-shape parameters plus aligned slices of expanded input layers (canvas_cnn.0,
-    entity_enc.0, and fusion.0)."""
+    matching-shape parameters plus block-aligned slices of expanded layers
+    (player_enc.0, queries, canvas_cnn.0, entity_enc.0, and fusion.0)."""
     ckpt = torch.load(Path(ckpt_path), map_location=device, weights_only=False)
     src_sd = ckpt["policy_state_dict"]
+    src_cfg = ckpt.get("policy_config", {})
     dst_sd = policy.state_dict()
     merged: dict[str, torch.Tensor] = {}
     transferred: list[str] = []
     adapted: list[str] = []
 
+    src_ed = int(src_cfg.get("entity_dim", policy.config.entity_dim))
+    src_nq = int(src_cfg.get("n_queries", src_sd["queries"].shape[0] if "queries" in src_sd else 4))
+    dst_nq = policy.config.n_queries
+    dst_ed = policy.config.entity_dim
+    src_has_local = "local_cnn.0.weight" in src_sd
+    dst_has_local = policy.local_cnn is not None
+
     for k, dst_v in dst_sd.items():
         if k in src_sd and src_sd[k].shape == dst_v.shape:
             merged[k] = src_sd[k]
             transferred.append(k)
+        elif k == "player_enc.0.weight" and k in src_sd:
+            src_w = src_sd[k]
+            if src_w.ndim == 2 and src_w.shape[0] == dst_v.shape[0]:
+                # Align player numeric block + prev_action(14) + goal(8)
+                tail_dim = PREV_ACTION_DIM + GOAL_DIM
+                src_p = int(src_cfg.get("player_dim", src_w.shape[1] - tail_dim))
+                dst_p = policy.config.player_dim
+                w = dst_v.clone() * 0.1
+                n_copy = min(max(0, src_p), dst_p)
+                if n_copy > 0:
+                    w[:, :n_copy] = src_w[:, :n_copy]
+                if src_p >= 0 and src_p + tail_dim <= src_w.shape[1] and dst_p + tail_dim <= dst_v.shape[1]:
+                    w[:, dst_p : dst_p + tail_dim] = src_w[:, src_p : src_p + tail_dim]
+                merged[k] = w
+                adapted.append(k)
+        elif k == "queries" and k in src_sd:
+            src_q = src_sd[k]
+            if src_q.ndim == 2 and src_q.shape[1] == dst_v.shape[1]:
+                w = dst_v.clone() * 0.1
+                nq_copy = min(src_q.shape[0], dst_v.shape[0])
+                w[:nq_copy] = src_q[:nq_copy]
+                merged[k] = w
+                adapted.append(k)
         elif k == "canvas_cnn.0.weight" and k in src_sd:
             src_w = src_sd[k]
             if src_w.ndim == 4 and src_w.shape[0] == dst_v.shape[0] and src_w.shape[2:] == dst_v.shape[2:]:
@@ -351,8 +385,7 @@ def load_warmstart_weights(
         elif k == "entity_enc.0.weight" and k in src_sd:
             src_w = src_sd[k]
             if src_w.ndim == 2 and src_w.shape[0] == dst_v.shape[0]:
-                # Align numeric columns (e.g. 28 -> 30) and embedding columns (type 24 + variant 12 + kind 8)
-                src_cfg = ckpt.get("policy_config", {})
+                # Align numeric columns (e.g. 28/30 -> 31) and embedding columns (type 24 + variant 12 + kind 8)
                 src_use_anim = bool(src_cfg.get("use_anim_emb", "anim_emb.weight" in src_sd))
                 src_num = int(src_cfg.get("entity_num_dim", src_w.shape[1] - (56 if src_use_anim else 44)))
                 dst_num = policy.config.entity_num_dim
@@ -366,9 +399,25 @@ def load_warmstart_weights(
                 merged[k] = w
                 adapted.append(k)
         elif k == "fusion.0.weight" and k in src_sd and src_sd[k].shape[0] == dst_v.shape[0]:
-            c_shared = min(src_sd[k].shape[1], dst_v.shape[1])
-            w = dst_v.clone() * 0.15
-            w[:, :c_shared] = src_sd[k][:, :c_shared]
+            src_w = src_sd[k]
+            w = dst_v.clone() * 0.1
+            if src_ed == dst_ed:
+                # Block-aligned copy: [p_feat(128), e_summary(nq*ed), c_feat(128), local_feat(64)]
+                w[:, :128] = src_w[:, :128]
+                e_copy = min(src_nq, dst_nq) * dst_ed
+                w[:, 128 : 128 + e_copy] = src_w[:, 128 : 128 + e_copy]
+                src_c0 = 128 + src_nq * src_ed
+                dst_c0 = 128 + dst_nq * dst_ed
+                if src_c0 + 128 <= src_w.shape[1] and dst_c0 + 128 <= dst_v.shape[1]:
+                    w[:, dst_c0 : dst_c0 + 128] = src_w[:, src_c0 : src_c0 + 128]
+                if src_has_local and dst_has_local:
+                    src_l0 = src_c0 + 128
+                    dst_l0 = dst_c0 + 128
+                    if src_l0 + 64 <= src_w.shape[1] and dst_l0 + 64 <= dst_v.shape[1]:
+                        w[:, dst_l0 : dst_l0 + 64] = src_w[:, src_l0 : src_l0 + 64]
+            else:
+                c_shared = min(src_w.shape[1], dst_v.shape[1])
+                w[:, :c_shared] = src_w[:, :c_shared]
             merged[k] = w
             adapted.append(k)
 
@@ -474,7 +523,9 @@ def ppo_update_m3(
             ent_mean = entropy.mean()
 
             mb_aim = aim_chunks[idx].reshape(-1)
-            valid_aim = mb_aim > 0
+            # Supervise aux_aim whenever an enemy is present (including 0=NONE when occluded/off-lane/out-of-range)
+            has_enemy_flat = mb_obs["player"][..., 22].reshape(-1) > 1e-4
+            valid_aim = (mb_aim > 0) | has_enemy_flat
             if cfg.aux_aim_coef > 0 and valid_aim.any():
                 logits_flat = aux_aim_logits.reshape(-1, aux_aim_logits.shape[-1])[valid_aim]
                 targets_flat = mb_aim[valid_aim]
@@ -574,6 +625,7 @@ def train_m3_ppo(
     p_cfg = PolicyConfig(
         hidden_dim=cfg.hidden_dim,
         entity_dim=cfg.entity_dim,
+        n_queries=cfg.n_queries,
         use_gru=cfg.use_gru,
         use_aux_nav=cfg.use_aux_nav,
         use_anim_emb=cfg.use_anim_emb,
@@ -799,6 +851,10 @@ def train_m3_ppo(
             buf.reset()
             policy.eval()
             t_roll0 = time.perf_counter()
+            roll_combat_steps = 0
+            roll_noshoot_steps = 0
+            roll_move_pairs = 0
+            roll_move_flips = 0
 
             for _step in range(cfg.rollout_steps):
                 keep_mask = torch.as_tensor(1.0 - episode_starts, dtype=torch.float32, device=device).view(1, n, 1)
@@ -829,6 +885,18 @@ def train_m3_ppo(
 
                 for i in range(n):
                     info_i = {"events": int(events_arr[i]), "death": bool(death_arr[i])}
+                    m_i = int(move_np[i])
+                    s_i = int(shoot_np[i])
+                    pm_i = prev_moves[i]
+                    if snaps[i].in_combat:
+                        roll_combat_steps += 1
+                        if s_i == 0:
+                            roll_noshoot_steps += 1
+                        if pm_i is not None:
+                            roll_move_pairs += 1
+                            if m_i != pm_i:
+                                roll_move_flips += 1
+                    p_vec_i = obs_np["player"][i]
                     res = trackers[i].step(
                         snaps[i],
                         next_snaps[i],
@@ -838,6 +906,13 @@ def train_m3_ppo(
                         info_i,
                         rng,
                         episode_horizon=cfg.horizon,
+                        move_action=m_i,
+                        shoot_action=s_i,
+                        prev_move_action=pm_i,
+                        ortho_lane_hit=p_vec_i[24:28],
+                        ortho_clear_norm=p_vec_i[28:32],
+                        wall_dists_norm=(float(p_vec_i[18]), float(p_vec_i[19]), float(p_vec_i[20]), float(p_vec_i[21])),
+                        player_range=float(p_vec_i[13]) * 500.0,
                     )
                     shaped_rewards[i] = res.reward
                     done_mask[i] = res.episode_done
@@ -997,6 +1072,8 @@ def train_m3_ppo(
                 "mean_return": round(float(np.mean(ep_returns)), 4) if ep_returns else 0.0,
                 "mean_hurt": round(mean_hurt, 3),
                 "mean_ep_len": round(float(np.mean(ep_lens)), 1) if ep_lens else 0.0,
+                "move_flip_rate": round(roll_move_flips / max(1, roll_move_pairs), 4),
+                "noshoot_frac": round(roll_noshoot_steps / max(1, roll_combat_steps), 4),
                 "mid_switches_total": switch_count_total,
                 **{k: round(v, 5) for k, v in opt_stats.items()},
             }
@@ -1014,6 +1091,7 @@ def train_m3_ppo(
                     f"std(len={metrics['steady_clear_steps']:4.1f},h={metrics['steady_clear_hurt']:.2f}) "
                     f"spd(len={metrics['speedrun_clear_steps']:4.1f},h={metrics['speedrun_clear_hurt']:.2f}) "
                     f"nav={metrics['aux_nav_acc']*100:4.1f}% aim={metrics['aux_aim_acc']*100:4.1f}% "
+                    f"flip={metrics['move_flip_rate']*100:4.1f}% nosht={metrics['noshoot_frac']*100:4.1f}% "
                     f"score={composite:+.3f}",
                     flush=True,
                 )
