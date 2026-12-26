@@ -24,6 +24,7 @@ venv/
 *.ckpt
 *.pt
 *.pth
+!checkpoints/*.pt
 
 # OS
 .DS_Store
