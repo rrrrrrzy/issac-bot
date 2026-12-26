@@ -219,3 +219,56 @@ def test_policy_step_and_sequence_hidden_reset_equivalence():
         torch.testing.assert_close(sl, sl_seq[:, step], atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(v, v_seq[:, step], atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(aux, aux_seq[:, step], atol=1e-5, rtol=1e-5)
+
+
+def test_policy_v2_impala_transformer_lstm_step_and_sequence_equivalence():
+    torch.manual_seed(42)
+    cfg = PolicyConfig(
+        hidden_dim=64,
+        entity_dim=32,
+        n_queries=8,
+        n_attn_heads=4,
+        n_entity_layers=2,
+        use_gru=True,
+        rnn_type="lstm",
+        arch_version="v2",
+        use_aux_nav=True,
+    )
+    policy = CombatPolicy(cfg)
+    policy.eval()
+    assert policy.hidden_slots == 2
+    assert policy.entity_transformer is not None
+    assert policy.lstm is not None
+
+    b, t = 2, 5
+    obs_seq = {
+        "player": torch.randn(b, t, PLAYER_DIM),
+        "canvas": torch.randn(b, t, CANVAS_CHANNELS, CANVAS_H, CANVAS_W),
+        "entities": torch.randn(b, t, MAX_ENTITIES, ENTITY_NUM_DIM),
+        "entity_type": torch.randint(0, 32, (b, t, MAX_ENTITIES)),
+        "entity_variant": torch.randint(0, 16, (b, t, MAX_ENTITIES)),
+        "entity_kind": torch.randint(0, 10, (b, t, MAX_ENTITIES)),
+        "entity_anim": torch.randint(0, 64, (b, t, MAX_ENTITIES)),
+        "entity_mask": torch.zeros(b, t, MAX_ENTITIES, dtype=torch.bool),
+        "prev_action": torch.zeros(b, t, PREV_ACTION_DIM),
+        "goal": torch.zeros(b, t, GOAL_DIM),
+    }
+    obs_seq["entity_mask"][:, :, :4] = True
+    obs_seq["entity_mask"][0, 0, :] = False  # 0 entities -> null_entity keeps Transformer & MHA finite
+
+    dones = torch.zeros(b, t)
+    dones[0, 2] = 1.0
+    h0 = torch.randn(2, b, 64)  # (h, c)
+
+    ml_seq, sl_seq, v_seq, aux_seq = policy.forward_sequence(obs_seq, dones, h0)
+    assert torch.isfinite(ml_seq).all() and torch.isfinite(v_seq).all()
+
+    h = h0.clone()
+    for step in range(t):
+        h = h * (1.0 - dones[:, step]).view(1, b, 1)
+        obs_t = {k: v[:, step] for k, v in obs_seq.items()}
+        ml, sl, v, aux, h = policy.forward_step(obs_t, h)
+        torch.testing.assert_close(ml, ml_seq[:, step], atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(sl, sl_seq[:, step], atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(v, v_seq[:, step], atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(aux, aux_seq[:, step], atol=1e-5, rtol=1e-5)

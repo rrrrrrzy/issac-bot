@@ -346,32 +346,124 @@ def test_v6_smoothness_wasted_shot_dense_damage_and_out_of_range_shaping():
     assert move_smoothness_penalty(7, 3) > move_smoothness_penalty(1, 3)  # R -> L (180 deg)
 
     rng = np.random.default_rng(19)
-    cfg = GoalRewardConfig(p_mid_segment_switch=0.0)
-    s_fight = _make_snapshot(px_cell=(5, 4), room_clear=False, hearts=6.0)
+    # Default config uses clean macro-only rewards (no micromanagement penalties)
+    default_cfg = GoalRewardConfig(p_mid_segment_switch=0.0)
+    assert default_cfg.move_reverse_penalty == 0.0
+    assert default_cfg.rock_shot_penalty == 0.0
+    assert default_cfg.wasted_shot_penalty == 0.0
+    assert default_cfg.corner_trap_penalty == 0.0
 
-    tr = GoalEpisodeTracker(cfg)
+    # Dense enemy damage bonus amplifies native damage reward under default macro-only config
+    s_fight = _make_snapshot(px_cell=(5, 4), room_clear=False, hearts=6.0)
+    tr_clean = GoalEpisodeTracker(default_cfg)
+    tr_clean.reset(s_fight, rng, forced_kind=GoalKind.CLEAR, forced_style=CombatStyle.SPEEDRUN)
+    r_dmg = tr_clean.step(
+        s_fight, s_fight, 0.25 - 0.002, False, False, {"events": 0}, rng,
+        move_action=3, prev_move_action=3, shoot_action=2,
+        ortho_lane_hit=[0.0, 1.0, 0.0, 0.0], ortho_clear_norm=[0.5, 0.8, 0.5, 0.5],
+    )
+    assert r_dmg.reward > 0.25 + 0.25 * default_cfg.speedrun_damage_bonus_scale - 0.05
+
+    # Optional micro-penalties still function cleanly when explicitly enabled
+    cfg_micro = GoalRewardConfig(p_mid_segment_switch=0.0, move_reverse_penalty=0.007, rock_shot_penalty=0.008)
+    tr = GoalEpisodeTracker(cfg_micro)
     tr.reset(s_fight, rng, forced_kind=GoalKind.CLEAR, forced_style=CombatStyle.SPEEDRUN)
-    # Valid shot along clear right lane -> zero shot penalty
     r_ok = tr.step(
         s_fight, s_fight, -0.002, False, False, {"events": 0}, rng,
         move_action=3, prev_move_action=3, shoot_action=2,
         ortho_lane_hit=[0.0, 1.0, 0.0, 0.0], ortho_clear_norm=[0.5, 0.8, 0.5, 0.5],
     )
-    # Shooting straight into an adjacent rock (lane_hit=0, clear_norm=0.05) + 180-deg reversal
     r_bad = tr.step(
         s_fight, s_fight, -0.002, False, False, {"events": 0}, rng,
         move_action=7, prev_move_action=3, shoot_action=2,
         ortho_lane_hit=[0.0, 0.0, 0.0, 0.0], ortho_clear_norm=[0.5, 0.05, 0.5, 0.5],
     )
-    assert r_bad.reward < r_ok.reward - (cfg.move_reverse_penalty + cfg.rock_shot_penalty) + 1e-5
+    assert r_bad.reward < r_ok.reward - (cfg_micro.move_reverse_penalty + cfg_micro.rock_shot_penalty) + 1e-5
 
-    # Dense enemy damage bonus amplifies native damage reward
-    r_dmg = tr.step(
-        s_fight, s_fight, 0.25 - 0.002, False, False, {"events": 0}, rng,
-        move_action=3, prev_move_action=3, shoot_action=2,
-        ortho_lane_hit=[0.0, 1.0, 0.0, 0.0], ortho_clear_norm=[0.5, 0.8, 0.5, 0.5],
+
+def test_v2_lstm_rollout_buffer_ppo_update_and_checkpoint_roundtrip(tmp_path: Path):
+    torch.manual_seed(17)
+    p_cfg = PolicyConfig(
+        hidden_dim=64,
+        entity_dim=32,
+        n_queries=8,
+        n_attn_heads=4,
+        n_entity_layers=2,
+        use_gru=True,
+        rnn_type="lstm",
+        arch_version="v2",
+        use_aux_nav=True,
     )
-    assert r_dmg.reward > 0.25 + 0.25 * cfg.speedrun_damage_bonus_scale - 0.05
+    policy = CombatPolicy(p_cfg)
+    assert policy.hidden_slots == 2
+    opt = torch.optim.Adam(policy.parameters(), lr=1e-3)
+    m3_cfg = M3PPOConfig(
+        num_envs=2,
+        rollout_steps=8,
+        chunk_len=4,
+        hidden_dim=64,
+        entity_dim=32,
+        n_queries=8,
+        n_attn_heads=4,
+        n_entity_layers=2,
+        rnn_type="lstm",
+        arch_version="v2",
+        ppo_epochs=2,
+        minibatch_chunks=2,
+        aux_aim_coef=0.08,
+        aux_nav_coef=0.25,
+        device="cpu",
+    )
+    buf = M3RolloutBuffer(m3_cfg.rollout_steps, m3_cfg.num_envs, m3_cfg.hidden_dim, hidden_slots=policy.hidden_slots)
+    rng = np.random.default_rng(17)
+    for step in range(m3_cfg.rollout_steps):
+        obs_b = {
+            "player": rng.standard_normal((2, PLAYER_DIM)).astype(np.float32),
+            "canvas": rng.standard_normal((2, CANVAS_CHANNELS, CANVAS_H, CANVAS_W)).astype(np.float32),
+            "entities": rng.standard_normal((2, MAX_ENTITIES, ENTITY_NUM_DIM)).astype(np.float32),
+            "entity_type": rng.integers(0, 16, size=(2, MAX_ENTITIES), dtype=np.int64),
+            "entity_variant": rng.integers(0, 8, size=(2, MAX_ENTITIES), dtype=np.int64),
+            "entity_kind": rng.integers(0, 8, size=(2, MAX_ENTITIES), dtype=np.int64),
+            "entity_anim": rng.integers(0, 32, size=(2, MAX_ENTITIES), dtype=np.int64),
+            "entity_mask": np.zeros((2, MAX_ENTITIES), dtype=bool),
+            "prev_action": np.zeros((2, PREV_ACTION_DIM), dtype=np.float32),
+            "goal": rng.standard_normal((2, GOAL_DIM)).astype(np.float32),
+            "aim_label": np.array([2, 0], dtype=np.int64),
+        }
+        obs_b["entity_mask"][:, :3] = True
+        buf.add(
+            obs_b,
+            nav_labels=np.array([3, -1], dtype=np.int64),
+            hidden_before=np.zeros((2, 2, 64), dtype=np.float32),
+            episode_start=np.array([1.0 if step == 0 else 0.0, 1.0 if step == 0 else 0.0], dtype=np.float32),
+            move=np.array([3, 1], dtype=np.int64),
+            shoot=np.array([2, 0], dtype=np.int64),
+            logp=np.array([-3.2, -3.2], dtype=np.float32),
+            value=np.array([0.1, 0.2], dtype=np.float32),
+            reward=np.array([0.3, 0.1], dtype=np.float32),
+            step_done=np.array([0.0, 0.0], dtype=np.float32),
+        )
+    buf.compute_gae(last_values=np.array([0.1, 0.1], dtype=np.float32), gamma=0.99, gae_lambda=0.95)
+    stats = ppo_update_m3(policy, opt, buf, m3_cfg, torch.device("cpu"), ent_coef=0.01)
+    assert all(np.isfinite(v) for v in stats.values())
+    assert stats["aux_aim_loss"] > 0.0 and stats["aux_nav_loss"] > 0.0
+
+    ckpt = save_checkpoint(
+        tmp_path / "v2_lstm.pt",
+        policy=policy,
+        optimizer=opt,
+        cfg=m3_cfg,  # type: ignore[arg-type]
+        global_steps=100,
+        update_idx=1,
+        metrics=stats,
+    )
+    from combat.checkpoint import load_policy_checkpoint
+
+    loaded, _ = load_policy_checkpoint(ckpt, device="cpu")
+    assert loaded.config.arch_version == "v2" and loaded.config.rnn_type == "lstm"
+    assert loaded.hidden_slots == 2
+    for p1, p2 in zip(policy.parameters(), loaded.parameters()):
+        torch.testing.assert_close(p1, p2)
 
 
 def test_speedrun_vs_steady_clear_rewards_and_goal_encoding():

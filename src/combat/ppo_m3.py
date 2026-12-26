@@ -139,18 +139,22 @@ class M3PPOConfig:
     vf_clip_eps: float = 0.2
     vf_coef: float = 0.5
     ent_coef: float = 0.015
-    ent_coef_final: float = 0.004
-    aux_aim_coef: float = 0.10
+    ent_coef_final: float = 0.003
+    aux_aim_coef: float = 0.08
     aux_nav_coef: float = 0.25
     ppo_epochs: int = 4
     minibatch_chunks: int = 32
     max_grad_norm: float = 0.5
 
-    # Policy architecture
-    hidden_dim: int = 256
-    entity_dim: int = 96
+    # Policy architecture (v2: IMPALA ResNet CNN + CoordConv + 2-layer Entity Self-Attn + 8q Cross-Attn + 512 LSTM)
+    hidden_dim: int = 512
+    entity_dim: int = 160
     n_queries: int = 8
+    n_attn_heads: int = 8
+    n_entity_layers: int = 2
     use_gru: bool = True
+    rnn_type: str = "lstm"
+    arch_version: str = "v2"
     use_aux_nav: bool = True
     use_anim_emb: bool = False
     use_local_crop: bool = True
@@ -165,13 +169,14 @@ class M3PPOConfig:
 
 
 class M3RolloutBuffer:
-    """Fixed-shape (T, N) rollout buffer with full-room canvas, rich entity ids, and aux labels."""
+    """Fixed-shape (T, N) rollout buffer with full-room canvas, rich entity ids, aux labels, and GRU/LSTM hiddens."""
 
-    def __init__(self, rollout_steps: int, num_envs: int, hidden_dim: int) -> None:
+    def __init__(self, rollout_steps: int, num_envs: int, hidden_dim: int, hidden_slots: int = 1) -> None:
         t, n = rollout_steps, num_envs
         self.t = t
         self.n = n
         self.hidden_dim = hidden_dim
+        self.hidden_slots = hidden_slots
         self.ptr = 0
 
         self.player = np.zeros((t, n, PLAYER_DIM), dtype=np.float32)
@@ -194,7 +199,7 @@ class M3RolloutBuffer:
         self.episode_starts = np.zeros((t, n), dtype=np.float32)
         self.step_dones = np.zeros((t, n), dtype=np.float32)
         self.values = np.zeros((t, n), dtype=np.float32)
-        self.hiddens = np.zeros((t, n, hidden_dim), dtype=np.float32)
+        self.hiddens = np.zeros((t, n, hidden_slots, hidden_dim), dtype=np.float32)
 
         self.advantages = np.zeros((t, n), dtype=np.float32)
         self.returns = np.zeros((t, n), dtype=np.float32)
@@ -229,7 +234,10 @@ class M3RolloutBuffer:
         self.aim_label[i] = obs_batch["aim_label"]
         self.nav_label[i] = nav_labels
 
-        self.hiddens[i] = hidden_before
+        if hidden_before.ndim == 2:
+            self.hiddens[i] = hidden_before[:, None, :]
+        else:
+            self.hiddens[i] = hidden_before
         self.episode_starts[i] = episode_start
         self.moves[i] = move
         self.shoots[i] = shoot
@@ -474,7 +482,7 @@ def ppo_update_m3(
     old_val_chunks = _to_chunks(buf.values, torch.float32)
     adv_chunks = _to_chunks(buf.advantages, torch.float32)
     ret_chunks = _to_chunks(buf.returns, torch.float32)
-    h_chunks = np.swapaxes(buf.hiddens, 0, 1).reshape(total_chunks, cl, buf.hidden_dim)[:, 0, :]
+    h_chunks = np.swapaxes(buf.hiddens, 0, 1).reshape(total_chunks, cl, buf.hidden_slots, buf.hidden_dim)[:, 0, :, :]
     init_h_chunks = torch.as_tensor(h_chunks, dtype=torch.float32, device=device)
 
     mb_size = max(1, min(cfg.minibatch_chunks, total_chunks))
@@ -495,7 +503,7 @@ def ppo_update_m3(
             idx = perm[start : start + mb_size]
             mb_obs = {k: v[idx] for k, v in obs_chunks.items()}
             mb_starts = starts_chunks[idx]
-            mb_h0 = init_h_chunks[idx].unsqueeze(0)
+            mb_h0 = init_h_chunks[idx].transpose(0, 1).contiguous()  # (hidden_slots, mb, hidden_dim)
             mb_moves = moves_chunks[idx]
             mb_shoots = shoots_chunks[idx]
             mb_old_logp = old_logp_chunks[idx]
@@ -523,9 +531,9 @@ def ppo_update_m3(
             ent_mean = entropy.mean()
 
             mb_aim = aim_chunks[idx].reshape(-1)
-            # Supervise aux_aim whenever an enemy is present (including 0=NONE when occluded/off-lane/out-of-range)
-            has_enemy_flat = mb_obs["player"][..., 22].reshape(-1) > 1e-4
-            valid_aim = (mb_aim > 0) | has_enemy_flat
+            # Only supervise aux_aim on unobstructed cardinal hits (mb_aim > 0) so off-axis
+            # tear-angling states are never biased toward NONE while rock-blocked states are ignored.
+            valid_aim = mb_aim > 0
             if cfg.aux_aim_coef > 0 and valid_aim.any():
                 logits_flat = aux_aim_logits.reshape(-1, aux_aim_logits.shape[-1])[valid_aim]
                 targets_flat = mb_aim[valid_aim]
@@ -626,12 +634,22 @@ def train_m3_ppo(
         hidden_dim=cfg.hidden_dim,
         entity_dim=cfg.entity_dim,
         n_queries=cfg.n_queries,
+        n_attn_heads=cfg.n_attn_heads,
+        n_entity_layers=cfg.n_entity_layers,
         use_gru=cfg.use_gru,
+        rnn_type=cfg.rnn_type,
+        arch_version=cfg.arch_version,
         use_aux_nav=cfg.use_aux_nav,
         use_anim_emb=cfg.use_anim_emb,
         use_local_crop=cfg.use_local_crop,
     )
     policy = CombatPolicy(p_cfg).to(device)
+    n_params = sum(p.numel() for p in policy.parameters())
+    print(
+        f"[m3_ppo] Policy arch={p_cfg.arch_version} rnn={p_cfg.rnn_type} hidden={p_cfg.hidden_dim} "
+        f"ent={p_cfg.entity_dim}x{p_cfg.n_entity_layers}L nq={p_cfg.n_queries} params={n_params:,}",
+        flush=True,
+    )
     optimizer = torch.optim.Adam(policy.parameters(), lr=cfg.lr, eps=1e-5)
 
     global_steps = 0
@@ -656,7 +674,7 @@ def train_m3_ppo(
         )
 
     n = cfg.num_envs
-    buf = M3RolloutBuffer(cfg.rollout_steps, n, cfg.hidden_dim)
+    buf = M3RolloutBuffer(cfg.rollout_steps, n, cfg.hidden_dim, hidden_slots=policy.hidden_slots)
     start_steps = global_steps
     steps_per_update = n * cfg.rollout_steps
     total_updates = max(1, (cfg.total_env_steps - global_steps + steps_per_update - 1) // steps_per_update)
@@ -859,7 +877,7 @@ def train_m3_ppo(
             for _step in range(cfg.rollout_steps):
                 keep_mask = torch.as_tensor(1.0 - episode_starts, dtype=torch.float32, device=device).view(1, n, 1)
                 hidden = hidden * keep_mask
-                hidden_before_np = hidden.squeeze(0).detach().cpu().numpy()
+                hidden_before_np = hidden.detach().cpu().numpy().transpose(1, 0, 2)  # (N, hidden_slots, hidden_dim)
 
                 obs_t = _obs_to_device(obs_np, device)
                 move_t, shoot_t, logp_t, val_t, next_hidden = policy.act(obs_t, hidden, deterministic=False)

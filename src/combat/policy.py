@@ -1,4 +1,10 @@
-"""Factored-head (move 9 x shoot 5) recurrent Entity-Attention combat RL policy."""
+"""Factored-head (move 9 x shoot 5) recurrent Entity-Attention combat RL policy.
+
+Supports:
+  - arch_version="v1": legacy compact CNN + Cross-Attention + GRU (1.1M params, backwards-compatible with v2..v5 ckpts)
+  - arch_version="v2": IMPALA ResNet CNN (+ CoordConv) + 2-layer Entity Self-Attention Transformer +
+    8-query Cross-Attention + ResNet 7x7 local CNN + 512-dim LSTM (~5.9M params)
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -29,13 +35,32 @@ LOCAL_CROP_RADIUS = 3  # 7x7 un-downsampled player-centered crop (exact 1-cell r
 LOCAL_CROP_SIZE = 2 * LOCAL_CROP_RADIUS + 1  # 7
 
 
+class _ResBlock(nn.Module):
+    """IMPALA-style residual conv block preserving spatial resolution."""
+
+    def __init__(self, channels: int) -> None:
+        super().__init__()
+        self.block = nn.Sequential(
+            nn.GELU(),
+            nn.Conv2d(channels, channels, kernel_size=3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(channels, channels, kernel_size=3, padding=1),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.block(x)
+
+
 @dataclass(frozen=True)
 class PolicyConfig:
     hidden_dim: int = 256
     entity_dim: int = 96
     n_queries: int = 8
     n_attn_heads: int = 4
+    n_entity_layers: int = 0
     use_gru: bool = True
+    rnn_type: str = "gru"  # "gru" | "lstm"
+    arch_version: str = "v1"  # "v1" (legacy compact) | "v2" (IMPALA + Transformer + LSTM)
     use_aux_nav: bool = False
     use_anim_emb: bool = False
     use_local_crop: bool = True
@@ -43,13 +68,16 @@ class PolicyConfig:
     canvas_channels: int = CANVAS_CHANNELS
     entity_num_dim: int = ENTITY_NUM_DIM
 
-    def to_dict(self) -> dict[str, int | bool]:
-        out: dict[str, int | bool] = {
+    def to_dict(self) -> dict[str, int | bool | str]:
+        out: dict[str, int | bool | str] = {
             "hidden_dim": self.hidden_dim,
             "entity_dim": self.entity_dim,
             "n_queries": self.n_queries,
             "n_attn_heads": self.n_attn_heads,
+            "n_entity_layers": self.n_entity_layers,
             "use_gru": self.use_gru,
+            "rnn_type": self.rnn_type,
+            "arch_version": self.arch_version,
             "use_anim_emb": self.use_anim_emb,
             "use_local_crop": self.use_local_crop,
             "player_dim": self.player_dim,
@@ -62,15 +90,19 @@ class PolicyConfig:
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, object]) -> "PolicyConfig":
-        # Backwards-compatible defaults for legacy M3 v2/v3/v4 and v5 checkpoints
+        # Backwards-compatible defaults for legacy M3 v2/v3/v4, v5, and v6 checkpoints
         is_legacy_v4 = "use_local_crop" not in raw and "canvas_channels" not in raw
         is_legacy_v5 = (not is_legacy_v4) and ("player_dim" not in raw)
+        arch = str(raw.get("arch_version", "v1"))
         return cls(
-            hidden_dim=int(raw.get("hidden_dim", 256)),
-            entity_dim=int(raw.get("entity_dim", 96)),
+            hidden_dim=int(raw.get("hidden_dim", 512 if arch == "v2" else 256)),
+            entity_dim=int(raw.get("entity_dim", 160 if arch == "v2" else 96)),
             n_queries=int(raw.get("n_queries", 4 if (is_legacy_v4 or is_legacy_v5) else 8)),
-            n_attn_heads=int(raw.get("n_attn_heads", 4)),
+            n_attn_heads=int(raw.get("n_attn_heads", 8 if arch == "v2" else 4)),
+            n_entity_layers=int(raw.get("n_entity_layers", 2 if arch == "v2" else 0)),
             use_gru=bool(raw.get("use_gru", True)),
+            rnn_type=str(raw.get("rnn_type", "lstm" if arch == "v2" else "gru")),
+            arch_version=arch,
             use_aux_nav=bool(raw.get("use_aux_nav", False)),
             use_anim_emb=bool(raw.get("use_anim_emb", True if is_legacy_v4 else False)),
             use_local_crop=bool(raw.get("use_local_crop", False if is_legacy_v4 else True)),
@@ -90,8 +122,8 @@ def _ortho_init(module: nn.Module, gain: float = 1.0) -> None:
 
 
 class CombatPolicy(nn.Module):
-    """L1 combat Actor-Critic with Entity Cross-Attention, full-room 16x28 canvas CNN,
-    optional GRU, factored move(9) + shoot(5) policy heads, and public geometry aux heads."""
+    """L1 combat Actor-Critic with Entity Transformer/Cross-Attention, full-room 16x28 CNN,
+    7x7 local CNN, GRU/LSTM temporal core, factored move(9) + shoot(5) heads, and aux heads."""
 
     def __init__(self, config: PolicyConfig | None = None) -> None:
         super().__init__()
@@ -99,28 +131,31 @@ class CombatPolicy(nn.Module):
         d = self.config.hidden_dim
         ed = self.config.entity_dim
         nq = self.config.n_queries
+        is_v2 = self.config.arch_version == "v2"
+        p_feat_dim = 192 if is_v2 else 128
 
         # Player + previous action + goal encoder
         p_dim = self.config.player_dim
         self.player_enc = nn.Sequential(
-            nn.Linear(p_dim + PREV_ACTION_DIM + GOAL_DIM, 128),
-            nn.LayerNorm(128),
+            nn.Linear(p_dim + PREV_ACTION_DIM + GOAL_DIM, p_feat_dim),
+            nn.LayerNorm(p_feat_dim),
             nn.GELU(),
-            nn.Linear(128, 128),
-            nn.LayerNorm(128),
+            nn.Linear(p_feat_dim, p_feat_dim),
+            nn.LayerNorm(p_feat_dim),
             nn.GELU(),
         )
 
-        # Entity token encoder + player-conditioned multi-query attention
-        # Encodes type, variant, kind plus geometric/LOS/env_hazard/height/sprite_frame features
-        # (anim_emb is disabled by default since training anim_id is 0 and local Lua lacks anim names)
+        # Entity token encoder + optional relational self-attention + player-conditioned cross-attention
         c_ch = self.config.canvas_channels
         e_num_dim = self.config.entity_num_dim
-        self.type_emb = nn.Embedding(ENTITY_TYPE_BUCKETS, 24)
-        self.variant_emb = nn.Embedding(ENTITY_VARIANT_BUCKETS, 12)
-        self.kind_emb = nn.Embedding(ENTITY_KIND_BUCKETS, 8)
+        t_emb_dim = 32 if is_v2 else 24
+        v_emb_dim = 16 if is_v2 else 12
+        k_emb_dim = 8
+        self.type_emb = nn.Embedding(ENTITY_TYPE_BUCKETS, t_emb_dim)
+        self.variant_emb = nn.Embedding(ENTITY_VARIANT_BUCKETS, v_emb_dim)
+        self.kind_emb = nn.Embedding(ENTITY_KIND_BUCKETS, k_emb_dim)
         self.anim_emb = nn.Embedding(ENTITY_ANIM_BUCKETS, 12) if self.config.use_anim_emb else None
-        ent_in_dim = e_num_dim + 24 + 12 + 8 + (12 if self.config.use_anim_emb else 0)
+        ent_in_dim = e_num_dim + t_emb_dim + v_emb_dim + k_emb_dim + (12 if self.config.use_anim_emb else 0)
         self.entity_enc = nn.Sequential(
             nn.Linear(ent_in_dim, ed),
             nn.LayerNorm(ed),
@@ -129,8 +164,27 @@ class CombatPolicy(nn.Module):
             nn.LayerNorm(ed),
         )
         self.queries = nn.Parameter(torch.randn(nq, ed) * 0.02)
-        self.player_to_query = nn.Linear(128, ed)
+        self.player_to_query = nn.Linear(p_feat_dim, ed)
         self.null_entity = nn.Parameter(torch.zeros(1, 1, ed))
+
+        if self.config.n_entity_layers > 0:
+            enc_layer = nn.TransformerEncoderLayer(
+                d_model=ed,
+                nhead=self.config.n_attn_heads,
+                dim_feedforward=ed * 2,
+                dropout=0.0,
+                activation="gelu",
+                batch_first=True,
+                norm_first=True,
+            )
+            self.entity_transformer: nn.Module | None = nn.TransformerEncoder(
+                enc_layer,
+                num_layers=self.config.n_entity_layers,
+                enable_nested_tensor=False,
+            )
+        else:
+            self.entity_transformer = None
+
         self.entity_attn = nn.MultiheadAttention(
             embed_dim=ed,
             num_heads=self.config.n_attn_heads,
@@ -138,52 +192,108 @@ class CombatPolicy(nn.Module):
             batch_first=True,
         )
 
-        # Full-room 16x28 canvas CNN (sees every wall, rock, pit, fire, enemy, proj, door, player, goal)
-        self.canvas_cnn = nn.Sequential(
-            nn.Conv2d(c_ch, 32, kernel_size=3, padding=1),                 # 16x28 -> 16x28
-            nn.GELU(),
-            nn.Conv2d(32, 48, kernel_size=3, stride=2, padding=1),         # 16x28 -> 8x14
-            nn.GELU(),
-            nn.Conv2d(48, 64, kernel_size=3, stride=2, padding=1),         # 8x14  -> 4x7
-            nn.GELU(),
-            nn.Conv2d(64, 64, kernel_size=3, padding=1),                   # 4x7   -> 4x7
-            nn.GELU(),
-            nn.Flatten(),
-            nn.Linear(64 * 4 * 7, 128),
-            nn.LayerNorm(128),
-            nn.GELU(),
-        )
+        # Full-room 16x28 spatial canvas CNN
+        if is_v2:
+            # CoordConv (x, y in [-1, 1]) + 3-stage IMPALA residual pyramid
+            xs = torch.linspace(-1.0, 1.0, CANVAS_W, dtype=torch.float32).view(1, 1, 1, CANVAS_W).expand(1, 1, CANVAS_H, CANVAS_W)
+            ys = torch.linspace(-1.0, 1.0, CANVAS_H, dtype=torch.float32).view(1, 1, CANVAS_H, 1).expand(1, 1, CANVAS_H, CANVAS_W)
+            self.register_buffer("_coord_grid", torch.cat([xs, ys], dim=1), persistent=False)
+            c_feat_dim = 256
+            self.canvas_cnn = nn.Sequential(
+                nn.Conv2d(c_ch + 2, 48, kernel_size=3, padding=1),         # 16x28 -> 16x28
+                _ResBlock(48),
+                nn.GELU(),
+                nn.Conv2d(48, 96, kernel_size=3, stride=2, padding=1),     # 16x28 -> 8x14
+                _ResBlock(96),
+                nn.GELU(),
+                nn.Conv2d(96, 128, kernel_size=3, stride=2, padding=1),    # 8x14  -> 4x7
+                _ResBlock(128),
+                nn.GELU(),
+                nn.Flatten(),
+                nn.Linear(128 * 4 * 7, c_feat_dim),
+                nn.LayerNorm(c_feat_dim),
+                nn.GELU(),
+            )
+        else:
+            c_feat_dim = 128
+            self.canvas_cnn = nn.Sequential(
+                nn.Conv2d(c_ch, 32, kernel_size=3, padding=1),             # 16x28 -> 16x28
+                nn.GELU(),
+                nn.Conv2d(32, 48, kernel_size=3, stride=2, padding=1),     # 16x28 -> 8x14
+                nn.GELU(),
+                nn.Conv2d(48, 64, kernel_size=3, stride=2, padding=1),     # 8x14  -> 4x7
+                nn.GELU(),
+                nn.Conv2d(64, 64, kernel_size=3, padding=1),               # 4x7   -> 4x7
+                nn.GELU(),
+                nn.Flatten(),
+                nn.Linear(64 * 4 * 7, c_feat_dim),
+                nn.LayerNorm(c_feat_dim),
+                nn.GELU(),
+            )
 
         # Un-downsampled player-centered 7x7 high-resolution local CNN (exact 1-cell rock/fire/LOS awareness)
         if self.config.use_local_crop:
-            self.local_cnn = nn.Sequential(
-                nn.Conv2d(c_ch, 32, kernel_size=3, padding=1),             # 7x7 -> 7x7
-                nn.GELU(),
-                nn.Conv2d(32, 32, kernel_size=3, padding=0),               # 7x7 -> 5x5
-                nn.GELU(),
-                nn.Conv2d(32, 32, kernel_size=3, padding=0),               # 5x5 -> 3x3
-                nn.GELU(),
-                nn.Flatten(),
-                nn.Linear(32 * 3 * 3, 64),
-                nn.LayerNorm(64),
-                nn.GELU(),
-            )
+            if is_v2:
+                local_feat_dim = 128
+                self.local_cnn: nn.Module | None = nn.Sequential(
+                    nn.Conv2d(c_ch, 48, kernel_size=3, padding=1),         # 7x7 -> 7x7
+                    _ResBlock(48),
+                    nn.GELU(),
+                    nn.Conv2d(48, 64, kernel_size=3, padding=0),           # 7x7 -> 5x5
+                    nn.GELU(),
+                    nn.Conv2d(64, 64, kernel_size=3, padding=0),           # 5x5 -> 3x3
+                    nn.GELU(),
+                    nn.Flatten(),
+                    nn.Linear(64 * 3 * 3, local_feat_dim),
+                    nn.LayerNorm(local_feat_dim),
+                    nn.GELU(),
+                )
+            else:
+                local_feat_dim = 64
+                self.local_cnn = nn.Sequential(
+                    nn.Conv2d(c_ch, 32, kernel_size=3, padding=1),         # 7x7 -> 7x7
+                    nn.GELU(),
+                    nn.Conv2d(32, 32, kernel_size=3, padding=0),           # 7x7 -> 5x5
+                    nn.GELU(),
+                    nn.Conv2d(32, 32, kernel_size=3, padding=0),           # 5x5 -> 3x3
+                    nn.GELU(),
+                    nn.Flatten(),
+                    nn.Linear(32 * 3 * 3, local_feat_dim),
+                    nn.LayerNorm(local_feat_dim),
+                    nn.GELU(),
+                )
             self.register_buffer("_crop_offs", torch.arange(LOCAL_CROP_SIZE, dtype=torch.long), persistent=False)
         else:
+            local_feat_dim = 0
             self.local_cnn = None
 
-        # Fusion -> temporal GRU -> Actor / Critic / Aux heads
-        fused_in = 128 + nq * ed + 128 + (64 if self.config.use_local_crop else 0)
+        # Fusion -> temporal GRU/LSTM -> Actor / Critic / Aux heads
+        fused_in = p_feat_dim + nq * ed + c_feat_dim + local_feat_dim
         self.fusion = nn.Sequential(
             nn.Linear(fused_in, d),
             nn.LayerNorm(d),
             nn.GELU(),
         )
-        self.gru = nn.GRU(d, d, num_layers=1, batch_first=True) if self.config.use_gru else None
+        if self.config.use_gru and self.config.rnn_type == "lstm":
+            self.lstm: nn.LSTM | None = nn.LSTM(d, d, num_layers=1, batch_first=True)
+            self.gru: nn.GRU | None = None
+            self.hidden_slots: int = 2
+        elif self.config.use_gru:
+            self.lstm = None
+            self.gru = nn.GRU(d, d, num_layers=1, batch_first=True)
+            self.hidden_slots = 1
+        else:
+            self.lstm = None
+            self.gru = None
+            self.hidden_slots = 1
         self.post_norm = nn.LayerNorm(d)
 
-        self.actor_mlp = nn.Sequential(nn.Linear(d, d), nn.GELU())
-        self.critic_mlp = nn.Sequential(nn.Linear(d, d), nn.GELU())
+        if is_v2:
+            self.actor_mlp = nn.Sequential(nn.Linear(d, d), nn.LayerNorm(d), nn.GELU())
+            self.critic_mlp = nn.Sequential(nn.Linear(d, d), nn.LayerNorm(d), nn.GELU())
+        else:
+            self.actor_mlp = nn.Sequential(nn.Linear(d, d), nn.GELU())
+            self.critic_mlp = nn.Sequential(nn.Linear(d, d), nn.GELU())
 
         self.move_head = nn.Linear(d, MOVE_CLASSES)
         self.shoot_head = nn.Linear(d, SHOOT_CLASSES)
@@ -191,8 +301,16 @@ class CombatPolicy(nn.Module):
         self.aux_nav_head = nn.Linear(d, MOVE_CLASSES) if self.config.use_aux_nav else None
         self.value_head = nn.Linear(d, 1)
 
-        # Orthogonal init for stable PPO updates
+        # Orthogonal init for stable PPO updates + positive LSTM forget-gate bias
         self.apply(lambda m: _ortho_init(m, gain=1.0))
+        if self.lstm is not None:
+            with torch.no_grad():
+                for name, param in self.lstm.named_parameters():
+                    if "weight" in name:
+                        nn.init.orthogonal_(param, gain=1.0)
+                    elif "bias" in name:
+                        param.zero_()
+                        param[d : 2 * d].fill_(1.0)  # PyTorch LSTM gate order: i, f, g, o
         _ortho_init(self.move_head, gain=0.01)
         _ortho_init(self.shoot_head, gain=0.01)
         _ortho_init(self.aux_aim_head, gain=0.1)
@@ -201,7 +319,11 @@ class CombatPolicy(nn.Module):
         _ortho_init(self.value_head, gain=1.0)
 
     def init_hidden(self, batch_size: int, device: torch.device) -> torch.Tensor:
-        return torch.zeros((1, batch_size, self.config.hidden_dim), dtype=torch.float32, device=device)
+        return torch.zeros(
+            (self.hidden_slots, batch_size, self.config.hidden_dim),
+            dtype=torch.float32,
+            device=device,
+        )
 
     def _extract_local_crop(self, canvas: torch.Tensor) -> torch.Tensor:
         """Extract exact un-downsampled 7x7 player-centered patch from full-room (N, C, H, W) canvas."""
@@ -238,22 +360,75 @@ class CombatPolicy(nn.Module):
             e_parts.append(self.anim_emb(obs["entity_anim"]))
         e_tok = self.entity_enc(torch.cat(e_parts, dim=-1))  # (N, M, ed)
         n = e_tok.shape[0]
-        # Prepend learned null token so attention is always well-defined even with 0 entities
+        # Prepend learned null token so self/cross attention is always well-defined even with 0 entities
         null_tok = self.null_entity.expand(n, 1, -1)
         kv = torch.cat([null_tok, e_tok], dim=1)  # (N, M+1, ed)
         null_valid = torch.zeros((n, 1), dtype=torch.bool, device=kv.device)
         key_pad = torch.cat([null_valid, ~obs["entity_mask"].bool()], dim=1)
 
+        if self.entity_transformer is not None:
+            kv = self.entity_transformer(kv, src_key_padding_mask=key_pad)
+
         q = self.queries.unsqueeze(0) + self.player_to_query(p_feat).unsqueeze(1)  # (N, nq, ed)
         e_summary, _ = self.entity_attn(q, kv, kv, key_padding_mask=key_pad, need_weights=False)
 
         canvas_in = obs["canvas"][:, : self.config.canvas_channels]
-        c_feat = self.canvas_cnn(canvas_in)
+        if self.config.arch_version == "v2":
+            coords = self._coord_grid.expand(n, -1, -1, -1).to(dtype=canvas_in.dtype)
+            c_feat = self.canvas_cnn(torch.cat([canvas_in, coords], dim=1))
+        else:
+            c_feat = self.canvas_cnn(canvas_in)
         fuse_parts = [p_feat, e_summary.flatten(1), c_feat]
         if self.local_cnn is not None:
             fuse_parts.append(self.local_cnn(self._extract_local_crop(canvas_in)))
         fused = self.fusion(torch.cat(fuse_parts, dim=-1))
         return fused
+
+    def _run_rnn_step(
+        self,
+        feat: torch.Tensor,
+        hidden: torch.Tensor | None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if hidden is None:
+            hidden = self.init_hidden(feat.shape[0], feat.device)
+        if self.lstm is not None:
+            h_in = hidden[0:1].contiguous()
+            c_in = hidden[1:2].contiguous()
+            out, (h_out, c_out) = self.lstm(feat.unsqueeze(1), (h_in, c_in))
+            return self.post_norm(out.squeeze(1)), torch.cat([h_out, c_out], dim=0)
+        if self.gru is not None:
+            out, next_hidden = self.gru(feat.unsqueeze(1), hidden)
+            return self.post_norm(out.squeeze(1)), next_hidden
+        return self.post_norm(feat), hidden
+
+    def _run_rnn_sequence(
+        self,
+        feats: torch.Tensor,
+        dones_seq: torch.Tensor,
+        init_hidden: torch.Tensor,
+    ) -> torch.Tensor:
+        b, t = feats.shape[:2]
+        if self.lstm is not None:
+            h = init_hidden[0:1].contiguous()
+            c = init_hidden[1:2].contiguous()
+            outputs = []
+            for step in range(t):
+                keep = (1.0 - dones_seq[:, step]).view(1, b, 1)
+                h = h * keep
+                c = c * keep
+                out_t, (h, c) = self.lstm(feats[:, step : step + 1, :], (h, c))
+                outputs.append(out_t)
+            return self.post_norm(torch.cat(outputs, dim=1))
+        if self.gru is not None:
+            h = init_hidden
+            outputs = []
+            for step in range(t):
+                keep = (1.0 - dones_seq[:, step]).view(1, b, 1)
+                h = h * keep
+                out_t, h = self.gru(feats[:, step : step + 1, :], h)
+                outputs.append(out_t)
+            return self.post_norm(torch.cat(outputs, dim=1))
+        return self.post_norm(feats)
 
     def forward_step(
         self,
@@ -262,14 +437,7 @@ class CombatPolicy(nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Single-step forward on (B, ...) -> (move_logits, shoot_logits, value, aux_aim_logits, next_hidden)."""
         feat = self.encode_frame(obs)  # (B, d)
-        if self.gru is not None:
-            if hidden is None:
-                hidden = self.init_hidden(feat.shape[0], feat.device)
-            out, next_hidden = self.gru(feat.unsqueeze(1), hidden)
-            h = self.post_norm(out.squeeze(1))
-        else:
-            h = self.post_norm(feat)
-            next_hidden = self.init_hidden(feat.shape[0], feat.device) if hidden is None else hidden
+        h, next_hidden = self._run_rnn_step(feat, hidden)
 
         a_h = self.actor_mlp(h)
         c_h = self.critic_mlp(h)
@@ -293,19 +461,7 @@ class CombatPolicy(nn.Module):
         b, t = obs_seq["player"].shape[:2]
         flat_obs = {k: v.reshape(b * t, *v.shape[2:]) for k, v in obs_seq.items()}
         feats = self.encode_frame(flat_obs).reshape(b, t, self.config.hidden_dim)
-
-        if self.gru is not None:
-            h = init_hidden  # (1, B, d)
-            outputs = []
-            for step in range(t):
-                # Reset hidden state whenever a new episode begins at this step
-                keep = (1.0 - dones_seq[:, step]).view(1, b, 1)
-                h = h * keep
-                out_t, h = self.gru(feats[:, step : step + 1, :], h)
-                outputs.append(out_t)
-            seq_h = self.post_norm(torch.cat(outputs, dim=1))
-        else:
-            seq_h = self.post_norm(feats)
+        seq_h = self._run_rnn_sequence(feats, dones_seq, init_hidden)
 
         a_h = self.actor_mlp(seq_h)
         c_h = self.critic_mlp(seq_h)
@@ -366,18 +522,7 @@ class CombatPolicy(nn.Module):
         b, t = obs_seq["player"].shape[:2]
         flat_obs = {k: v.reshape(b * t, *v.shape[2:]) for k, v in obs_seq.items()}
         feats = self.encode_frame(flat_obs).reshape(b, t, self.config.hidden_dim)
-
-        if self.gru is not None:
-            h = init_hidden
-            outputs = []
-            for step in range(t):
-                keep = (1.0 - dones_seq[:, step]).view(1, b, 1)
-                h = h * keep
-                out_t, h = self.gru(feats[:, step : step + 1, :], h)
-                outputs.append(out_t)
-            seq_h = self.post_norm(torch.cat(outputs, dim=1))
-        else:
-            seq_h = self.post_norm(feats)
+        seq_h = self._run_rnn_sequence(feats, dones_seq, init_hidden)
 
         a_h = self.actor_mlp(seq_h)
         c_h = self.critic_mlp(seq_h)

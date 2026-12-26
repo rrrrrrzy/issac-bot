@@ -296,16 +296,17 @@ class GoalRewardConfig:
     # Global low-damage / multi-room survival shaping (kept light in speedrun, amplified in steady)
     base_extra_hurt_penalty: float = 0.05
 
-    # M3 v6 combat quality shaping: smoothness, anti-rock/wasted shooting, dense DPS, corner kiting
-    move_reverse_penalty: float = 0.007
-    move_turn_penalty: float = 0.0025
-    rock_shot_penalty: float = 0.008
-    wasted_shot_penalty: float = 0.003
+    # Optional micro-penalties (disabled by default = 0.0 so the larger v2 architecture learns
+    # routing, tear angling, smoothness, and circular kiting organically from clean macro rewards)
+    move_reverse_penalty: float = 0.0
+    move_turn_penalty: float = 0.0
+    rock_shot_penalty: float = 0.0
+    wasted_shot_penalty: float = 0.0
     speedrun_damage_bonus_scale: float = 2.00
     steady_damage_bonus_scale: float = 1.20
-    speedrun_out_of_range_penalty: float = 0.012
-    steady_out_of_range_penalty: float = 0.004
-    corner_trap_penalty: float = 0.008
+    speedrun_out_of_range_penalty: float = 0.0
+    steady_out_of_range_penalty: float = 0.0
+    corner_trap_penalty: float = 0.0
 
     # Style-conditioned CLEAR reward shaping (steady vs speedrun)
     p_speedrun: float = 0.50

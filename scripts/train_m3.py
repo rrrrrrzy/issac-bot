@@ -43,12 +43,17 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--lr-final", type=float, default=3e-5)
     parser.add_argument("--ent-coef", type=float, default=0.015)
-    parser.add_argument("--ent-coef-final", type=float, default=0.004)
-    parser.add_argument("--aux-aim-coef", type=float, default=0.10)
+    parser.add_argument("--ent-coef-final", type=float, default=0.003)
+    parser.add_argument("--aux-aim-coef", type=float, default=0.08)
     parser.add_argument("--aux-nav-coef", type=float, default=0.25)
     parser.add_argument("--ppo-epochs", type=int, default=4)
     parser.add_argument("--minibatch-chunks", type=int, default=32)
-    parser.add_argument("--hidden-dim", type=int, default=256)
+    parser.add_argument("--arch-version", type=str, default="v2", choices=("v1", "v2"))
+    parser.add_argument("--rnn-type", type=str, default="lstm", choices=("gru", "lstm"))
+    parser.add_argument("--hidden-dim", type=int, default=512)
+    parser.add_argument("--entity-dim", type=int, default=160)
+    parser.add_argument("--n-entity-layers", type=int, default=2)
+    parser.add_argument("--n-attn-heads", type=int, default=8)
     parser.add_argument("--n-queries", type=int, default=8)
     parser.add_argument("--port", type=int, default=28620)
     parser.add_argument("--seed", type=int, default=103)
@@ -92,7 +97,12 @@ def main() -> None:
         aux_nav_coef=args.aux_nav_coef,
         ppo_epochs=args.ppo_epochs,
         minibatch_chunks=args.minibatch_chunks,
+        arch_version=args.arch_version,
+        rnn_type=args.rnn_type,
         hidden_dim=args.hidden_dim,
+        entity_dim=args.entity_dim,
+        n_entity_layers=args.n_entity_layers,
+        n_attn_heads=args.n_attn_heads,
         n_queries=args.n_queries,
         port=args.port,
         seed=args.seed,
