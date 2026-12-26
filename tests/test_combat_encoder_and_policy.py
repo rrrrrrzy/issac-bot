@@ -74,6 +74,77 @@ def test_encode_obs_shapes_and_public_aim_label():
     # GOTO_DOOR aliases identically to GOTO_CELL at the policy input
     enc_door = encode_obs(frame, goal=GoalIntent(kind=GoalKind.GOTO_DOOR, target=(10, 4)))
     np.testing.assert_allclose(enc_door.goal, enc.goal)
+    assert enc.entities[0, 28] == 1.0  # los_clear=1 on unobstructed floor
+    assert enc.entities[0, 29] == 0.0  # not an env hazard
+    assert enc.canvas[10, 4, 10] == 1.0  # enemy_map rasterized at (col=10, row=4)
+
+
+def test_obs_encoder_rock_los_pit_fire_and_narrow_lshape_walls():
+    gw, gh = 15, 9
+
+    # 1) 3-cell rock wall between player (5,4) and enemy (9,4) blocks LOS & suppresses aim_label; pit does NOT
+    frame = _make_v3_frame(enemies=[(380.0, 180.0, V3.ENTITY_KIND["npc"], 1 | 2 | 8)])  # (9,4)
+    frame["P"][0, V3.col(V3.P_COLS, "x")] = 220.0  # cell_center(5,4)
+    frame["P"][0, V3.col(V3.P_COLS, "y")] = 180.0
+    enc_open = encode_obs(frame)
+    assert enc_open.entities[0, 28] == 1.0 and enc_open.aim_label == 2
+
+    frame_rock = {k: v.copy() for k, v in frame.items()}
+    for r in (3, 4, 5):
+        frame_rock["canvas"][r, 7, 0] = float(1 | (2 << 1) | (1 << 4))  # solid rock
+    enc_rock = encode_obs(frame_rock)
+    assert enc_rock.entities[0, 28] == 0.0
+    assert enc_rock.aim_label == 0  # occluded enemy must NOT supervise shoot-into-rock
+
+    frame_pit = {k: v.copy() for k, v in frame.items()}
+    for r in (3, 4, 5):
+        frame_pit["canvas"][r, 7, 0] = float(1 | (1 << 5))  # pit only, solid=0
+    enc_pit = encode_obs(frame_pit)
+    assert enc_pit.entities[0, 28] == 1.0 and enc_pit.aim_label == 2
+
+    # 2) Lit fireplace (type=33, cdmg=1.0, npc_flags=0) rasterized to hazard/solid/env_hazard_map & entity flag
+    frame_fire = _make_v3_frame(enemies=[])
+    E_fire = np.zeros((2, V3.EF), dtype=np.float32)
+    # Lit fire at (7, 4)
+    E_fire[0, V3.col(V3.E_COLS, "type")] = 33
+    E_fire[0, V3.col(V3.E_COLS, "x")] = 300.0
+    E_fire[0, V3.col(V3.E_COLS, "y")] = 180.0
+    E_fire[0, V3.col(V3.E_COLS, "cdmg")] = 1.0
+    E_fire[0, V3.col(V3.E_COLS, "kind")] = V3.ENTITY_KIND["npc"]
+    # Extinguished fire at (8, 4) (cdmg=0)
+    E_fire[1, V3.col(V3.E_COLS, "type")] = 33
+    E_fire[1, V3.col(V3.E_COLS, "x")] = 340.0
+    E_fire[1, V3.col(V3.E_COLS, "y")] = 180.0
+    E_fire[1, V3.col(V3.E_COLS, "cdmg")] = 0.0
+    E_fire[1, V3.col(V3.E_COLS, "kind")] = V3.ENTITY_KIND["npc"]
+    frame_fire["E"] = E_fire
+    enc_fire = encode_obs(frame_fire)
+    assert enc_fire.entities[0, 29] == 1.0 and enc_fire.entities[1, 29] == 0.0
+    assert enc_fire.canvas[4, 4, 7] == 1.0 and enc_fire.canvas[1, 4, 7] == 1.0
+    assert enc_fire.canvas[12, 4, 7] == 1.0 and enc_fire.canvas[7, 4, 7] == 0.0
+    assert enc_fire.canvas[4, 4, 8] == 0.0  # extinguished fire is NOT hazard
+
+    # 3) Narrow room (shape=2, inside only col=5..9 inside gw=15) & concave L-shaped room wall distances
+    canvas_narrow = np.zeros((CANVAS_H, CANVAS_W, V3.ROOM_WORDS), dtype=np.float32)
+    canvas_narrow[1:8, 5:10, 0] = 1.0  # inside col 5..9 only
+    P_nar = frame["P"].copy()
+    P_nar[0, V3.col(V3.P_COLS, "x")] = 395.0  # pressed right against col=9 wall (right wall at x=400)
+    P_nar[0, V3.col(V3.P_COLS, "y")] = 180.0
+    enc_nar = encode_obs({"P": P_nar, "canvas": canvas_narrow, "E": np.zeros((0, V3.EF), np.float32)})
+    right_d = float(enc_nar.player[19])
+    assert 0.0 <= right_d < 0.03, f"expected ~0.01 right_d in narrow room, got {right_d}"
+
+    # L-shaped 2x2 room: top half col=1..13 (row=1..7), bottom half col=1..26 (row=8..14)
+    canvas_l = np.zeros((CANVAS_H, CANVAS_W, V3.ROOM_WORDS), dtype=np.float32)
+    canvas_l[1:8, 1:14, 0] = 1.0
+    canvas_l[8:15, 1:27, 0] = 1.0
+    P_l = frame["P"].copy()
+    P_l[0, V3.col(V3.P_COLS, "grid_w")] = 28.0
+    P_l[0, V3.col(V3.P_COLS, "grid_h")] = 16.0
+    P_l[0, V3.col(V3.P_COLS, "x")] = 555.0  # col=13 right edge (wall at x=560) in upper narrow arm
+    P_l[0, V3.col(V3.P_COLS, "y")] = 180.0  # row=4
+    enc_l = encode_obs({"P": P_l, "canvas": canvas_l, "E": np.zeros((0, V3.EF), np.float32)})
+    assert 0.0 <= float(enc_l.player[19]) < 0.03  # true right wall at col 13, not col 26!
 
 
 def test_encode_obs_handles_empty_and_dead_frames():

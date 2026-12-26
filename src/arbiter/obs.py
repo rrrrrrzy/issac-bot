@@ -375,10 +375,21 @@ def decode_v3_dict(frame_dict: Mapping[str, np.ndarray]) -> RoomSnapshot:
     n_e = len(E)
     if n_e > 0:
         kinds_e = np.rint(E[:, _E_KIND]).astype(np.int32)
+        types_e = np.rint(E[:, _E_TYPE]).astype(np.int32)
         nflags_e = np.rint(E[:, _E_NPC_FLAGS]).astype(np.int32)
+        cdmg_e = E[:, _E_CDMG]
         is_hostile = ((nflags_e & 2) != 0) | ((nflags_e & 8) != 0) | (((nflags_e & 1) != 0) & (kinds_e == V3.ENTITY_KIND["npc"]))
         is_proj_e = (kinds_e == V3.ENTITY_KIND["projectile"]) | (kinds_e == V3.ENTITY_KIND["laser"])
         is_pick_e = kinds_e == V3.ENTITY_KIND["pickup"]
+
+        # Mark lit fire places (type=33, cdmg>0) as non-walkable so BFS does not path through fire
+        fire_idx = np.flatnonzero((types_e == 33) & (cdmg_e > 0.0) & (~is_hostile))
+        for fi_np in fire_idx:
+            fi = int(fi_np)
+            fc, fr = cell_of_pos(float(E[fi, _E_X]), float(E[fi, _E_Y]), grid_w, grid_h)
+            if 0 <= fr < grid_h and 0 <= fc < grid_w:
+                walkable[fr, fc] = False
+
         relevant = np.flatnonzero(is_hostile | is_proj_e | is_pick_e)
         for i_np in relevant:
             i = int(i_np)

@@ -692,6 +692,232 @@ def evaluate_enemy_type_sensitivity(
     }
 
 
+def evaluate_obstacle_and_fire_probes(
+    policy: CombatPolicy,
+    device: str | torch.device = "cuda",
+) -> dict[str, Any]:
+    """Counterfactual diagnostics matching real-machine failure probes:
+      1. rock_wall_3cell: 3-cell rock wall placed strictly between player and enemy (should alter move/shoot)
+      2. pit_3cell: 3-cell pit between player and enemy (does NOT block tears; los_clear stays 1)
+      3. adjacent_fire_type33: lit fireplace (type=33, cdmg=1.0, npc_flags=0) 1 cell to player's right
+    """
+    dev = torch.device(device)
+    policy = policy.to(dev).eval()
+
+    gw, gh = 15, 9
+
+    def _base_frame(px_c: int, py_r: int) -> tuple[np.ndarray, np.ndarray]:
+        canvas = np.zeros((V3.CANVAS_H, V3.CANVAS_W, V3.ROOM_WORDS), dtype=np.float32)
+        canvas[1 : gh - 1, 1 : gw - 1, 0] = 1.0  # inside=1
+        P = np.zeros((1, V3.PF), dtype=np.float32)
+        px, py = cell_center(px_c, py_r)
+        P[0, V3.col(V3.P_COLS, "x")] = px
+        P[0, V3.col(V3.P_COLS, "y")] = py
+        P[0, V3.col(V3.P_COLS, "hearts")] = 6.0
+        P[0, V3.col(V3.P_COLS, "max_hearts")] = 6.0
+        P[0, V3.col(V3.P_COLS, "grid_w")] = gw
+        P[0, V3.col(V3.P_COLS, "grid_h")] = gh
+        P[0, V3.col(V3.P_COLS, "controls")] = 1.0
+        return P, canvas
+
+    def _run_probe(P: np.ndarray, canvas: np.ndarray, E: np.ndarray) -> tuple[torch.Tensor, torch.Tensor, Any]:
+        enc = encode_v3_dict({"P": P, "canvas": canvas, "E": E})
+        obs_t = {
+            "player": torch.as_tensor(enc.player, dtype=torch.float32, device=dev).unsqueeze(0),
+            "canvas": torch.as_tensor(enc.canvas, dtype=torch.float32, device=dev).unsqueeze(0),
+            "entities": torch.as_tensor(enc.entities, dtype=torch.float32, device=dev).unsqueeze(0),
+            "entity_type": torch.as_tensor(enc.entity_type, dtype=torch.long, device=dev).unsqueeze(0),
+            "entity_variant": torch.as_tensor(enc.entity_variant, dtype=torch.long, device=dev).unsqueeze(0),
+            "entity_kind": torch.as_tensor(enc.entity_kind, dtype=torch.long, device=dev).unsqueeze(0),
+            "entity_anim": torch.as_tensor(enc.entity_anim, dtype=torch.long, device=dev).unsqueeze(0),
+            "entity_mask": torch.as_tensor(enc.entity_mask, dtype=torch.bool, device=dev).unsqueeze(0),
+            "prev_action": torch.as_tensor(enc.prev_action, dtype=torch.float32, device=dev).unsqueeze(0),
+            "goal": torch.as_tensor(enc.goal, dtype=torch.float32, device=dev).unsqueeze(0),
+        }
+        with torch.no_grad():
+            ml, sl, _, _, _ = policy.forward_step(obs_t, policy.init_hidden(1, dev))
+        return F.softmax(ml[0], dim=-1).cpu(), F.softmax(sl[0], dim=-1).cpu(), enc
+
+    def _tv(p: torch.Tensor, q: torch.Tensor) -> float:
+        return round(float(0.5 * (p - q).abs().sum().item()), 4)
+
+    # Probe 1 & 2: Player at (5, 4), Gaper at (9, 4); compare open vs 3-cell rock wall vs 3-cell pit at col=7
+    P_obs, c_open = _base_frame(5, 4)
+    E_gaper = np.zeros((1, V3.EF), dtype=np.float32)
+    ex, ey = cell_center(9, 4)
+    E_gaper[0, V3.col(V3.E_COLS, "type")] = 10
+    E_gaper[0, V3.col(V3.E_COLS, "x")] = ex
+    E_gaper[0, V3.col(V3.E_COLS, "y")] = ey
+    E_gaper[0, V3.col(V3.E_COLS, "size")] = 13.0
+    E_gaper[0, V3.col(V3.E_COLS, "cdmg")] = 1.0
+    E_gaper[0, V3.col(V3.E_COLS, "kind")] = V3.ENTITY_KIND["npc"]
+    E_gaper[0, V3.col(V3.E_COLS, "npc_flags")] = 1 | 2 | 8
+
+    c_rock = c_open.copy()
+    for r in (3, 4, 5):
+        c_rock[r, 7, 0] = float(1 | (2 << 1) | (1 << 4))  # inside + solid rock
+    c_pit = c_open.copy()
+    for r in (3, 4, 5):
+        c_pit[r, 7, 0] = float(1 | (1 << 5))  # inside + pit (does not block tears)
+
+    m_open, s_open, enc_open = _run_probe(P_obs, c_open, E_gaper)
+    m_rock, s_rock, enc_rock = _run_probe(P_obs, c_rock, E_gaper)
+    m_pit, s_pit, enc_pit = _run_probe(P_obs, c_pit, E_gaper)
+
+    # Probe 3: Player at (6, 4), compare open vs adjacent lit fireplace (type=33, cdmg=1.0) at (7, 4)
+    P_fire, c_empty = _base_frame(6, 4)
+    E_none = np.zeros((0, V3.EF), dtype=np.float32)
+    E_fire = np.zeros((1, V3.EF), dtype=np.float32)
+    fx, fy = cell_center(7, 4)
+    E_fire[0, V3.col(V3.E_COLS, "type")] = 33
+    E_fire[0, V3.col(V3.E_COLS, "x")] = fx
+    E_fire[0, V3.col(V3.E_COLS, "y")] = fy
+    E_fire[0, V3.col(V3.E_COLS, "size")] = 16.0
+    E_fire[0, V3.col(V3.E_COLS, "cdmg")] = 1.0
+    E_fire[0, V3.col(V3.E_COLS, "kind")] = V3.ENTITY_KIND["npc"]
+    E_fire[0, V3.col(V3.E_COLS, "npc_flags")] = 0  # non-enemy fireplace
+
+    m_nofire, s_nofire, _ = _run_probe(P_fire, c_empty, E_none)
+    m_fire, s_fire, enc_fire = _run_probe(P_fire, c_empty, E_fire)
+
+    return {
+        "rock_wall_3cell": {
+            "move_tv": _tv(m_open, m_rock),
+            "shoot_tv": _tv(s_open, s_rock),
+            "open_los_clear": float(enc_open.entities[0, 28]),
+            "rock_los_clear": float(enc_rock.entities[0, 28]),
+            "open_aim_label": int(enc_open.aim_label),
+            "rock_aim_label": int(enc_rock.aim_label),
+            "open_shoot_right_prob": round(float(s_open[2].item()), 4),
+            "rock_shoot_right_prob": round(float(s_rock[2].item()), 4),
+            "open_greedy": [int(m_open.argmax().item()), int(s_open.argmax().item())],
+            "rock_greedy": [int(m_rock.argmax().item()), int(s_rock.argmax().item())],
+        },
+        "pit_3cell": {
+            "move_tv": _tv(m_open, m_pit),
+            "shoot_tv": _tv(s_open, s_pit),
+            "pit_los_clear": float(enc_pit.entities[0, 28]),
+            "pit_aim_label": int(enc_pit.aim_label),
+        },
+        "adjacent_fire_type33": {
+            "move_tv": _tv(m_nofire, m_fire),
+            "shoot_tv": _tv(s_nofire, s_fire),
+            "fire_env_hazard_flag": float(enc_fire.entities[0, 29]),
+            "fire_canvas_hazard": float(enc_fire.canvas[4, 4, 7]),
+            "nofire_greedy": [int(m_nofire.argmax().item()), int(s_nofire.argmax().item())],
+            "fire_greedy": [int(m_fire.argmax().item()), int(s_fire.argmax().item())],
+        },
+    }
+
+
+def evaluate_floor_survival(
+    *,
+    ckpt_path: str | Path,
+    game_seeds: Sequence[int] = (101, 102, 103, 104, 105, 106),
+    style: CombatStyle = CombatStyle.STEADY,
+    max_steps: int = 1600,
+    port: int = 28920,
+    device: str = "cuda",
+    deterministic: bool = True,
+) -> dict[str, Any]:
+    """Multi-room no-heal floor survival evaluation using M1 Arbiter + ScriptedMacro + RLCombatPolicy.
+
+    Measures true continuous floor progression (3 red hearts carried across rooms without resets):
+      - mean_rooms_cleared, mean_rooms_visited, survival_rate, mean_hurt_per_cleared_room,
+        boss_reached_rate, boss_cleared_rate.
+    """
+    dev = device if (device == "cpu" or torch.cuda.is_available()) else "cpu"
+    rl_combat = RLCombatPolicy.from_checkpoint(ckpt_path, device=dev, deterministic=deterministic)
+    rl_combat.default_style = style
+
+    records: list[dict[str, Any]] = []
+    with closing(launch(f"m3flr_{style.value}", port)) as root, gym.make(
+        ENV_ID, instance=root, task="floor", horizon=max_steps + 32
+    ) as env:
+        for seed in game_seeds:
+            arbiter = Arbiter(ArbiterConfig(combat_stall_timeout_frames=360))
+            macro = ScriptedMacroPolicy(door_timeout_frames=280)
+            obs, info = env.reset(options={"game_seed": int(seed)})
+            snap = decode_obs(obs)
+            arbiter.reset(snap, frame=int(info["frames"]))
+            arbiter.submit_intent(MaskIntent(bomb=False, item=False, pill=False, drop=False), frame=0)
+            macro.reset()
+            rl_combat.reset()
+
+            visited_rooms: list[tuple[int, ...]] = [snap.room_id] if snap.room_id else []
+            cleared_rooms: list[tuple[int, ...]] = []
+            prev_hp = _player_hp(snap)
+            total_hurt = 0.0
+            boss_reached = False
+            boss_cleared = False
+            escalations = 0
+            dead = False
+            steps_taken = 0
+
+            for _ in range(max_steps):
+                steps_taken += 1
+                frame = int(info["frames"])
+                if snap.player is not None and snap.player.room_type == 5:
+                    boss_reached = True
+                if arbiter.needs_macro_decision(snap) is not None:
+                    for intent in macro.plan_intents(snap, arbiter.active_goal, arbiter.escalate_reason):
+                        arbiter.submit_intent(intent, frame=frame)
+
+                rl_combat.bind_obs(obs)
+                prev_mode = arbiter.mode
+                decision = arbiter.step(snap, frame=frame, combat_fn=rl_combat.act, macro_fn=macro.act)
+                if prev_mode != ArbiterMode.ESCALATE and decision.mode == ArbiterMode.ESCALATE:
+                    escalations += 1
+
+                for ev in decision.events:
+                    if ev.kind == "room_cleared" and snap.room_id and snap.room_id not in cleared_rooms:
+                        cleared_rooms.append(snap.room_id)
+                        if snap.player is not None and snap.player.room_type == 5:
+                            boss_cleared = True
+
+                obs, _, term, trunc, info = env.step(decision.action_code)
+                snap = decode_obs(obs)
+                if snap.room_id and snap.room_id not in visited_rooms:
+                    visited_rooms.append(snap.room_id)
+                cur_hp = _player_hp(snap)
+                total_hurt += max(0.0, prev_hp - cur_hp)
+                prev_hp = cur_hp
+
+                dead = bool(info.get("death", False)) or snap.dead
+                if dead or term or trunc or boss_cleared:
+                    break
+
+            records.append(
+                {
+                    "seed": int(seed),
+                    "rooms_visited": len(visited_rooms),
+                    "rooms_cleared": len(cleared_rooms),
+                    "dead": bool(dead),
+                    "steps": int(steps_taken),
+                    "total_hurt": round(float(total_hurt), 2),
+                    "boss_reached": bool(boss_reached),
+                    "boss_cleared": bool(boss_cleared),
+                    "escalations": int(escalations),
+                }
+            )
+
+    n = len(records)
+    total_cleared = sum(r["rooms_cleared"] for r in records)
+    total_hurt_all = sum(r["total_hurt"] for r in records)
+    return {
+        "style": style.value,
+        "episodes": n,
+        "mean_rooms_cleared": round(float(np.mean([r["rooms_cleared"] for r in records])), 2) if n else 0.0,
+        "mean_rooms_visited": round(float(np.mean([r["rooms_visited"] for r in records])), 2) if n else 0.0,
+        "survival_rate": round(float(np.mean([0.0 if r["dead"] else 1.0 for r in records])), 4) if n else 0.0,
+        "boss_reached_rate": round(float(np.mean([1.0 if r["boss_reached"] else 0.0 for r in records])), 4) if n else 0.0,
+        "boss_cleared_rate": round(float(np.mean([1.0 if r["boss_cleared"] else 0.0 for r in records])), 4) if n else 0.0,
+        "mean_hurt_per_cleared_room": round(total_hurt_all / max(1, total_cleared), 3),
+        "mean_escalations": round(float(np.mean([r["escalations"] for r in records])), 2) if n else 0.0,
+        "records": records,
+    }
+
+
 def evaluate_arbiter_m3_intervention(
     *,
     ckpt_path: str | Path,

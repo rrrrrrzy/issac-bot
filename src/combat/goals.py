@@ -255,18 +255,23 @@ class GoalRewardConfig:
     large_clear_bonus: float = 0.50
     escape_penalty: float = 0.60
 
+    # Global low-damage / multi-room survival shaping (discourages face-tanking trades in both styles)
+    base_extra_hurt_penalty: float = 0.35
+
     # Style-conditioned CLEAR reward shaping (steady vs speedrun)
     p_speedrun: float = 0.50
     # Speedrun: stronger per-step clear time penalty + fast-clear completion bonus (capped safely below death cost)
     speedrun_clear_step_penalty: float = 0.010
     speedrun_boss_step_penalty: float = 0.005
     speedrun_fast_clear_bonus: float = 0.80
+    speedrun_no_hit_clear_bonus: float = 0.25
     speedrun_fast_ref_steps: int = 120
     speedrun_boss_fast_ref_steps: int = 560
-    # Steady: light step penalty + moderate hurt penalty + zero-damage clear bonus
+    # Steady: light step penalty + stronger hurt penalty + high zero/low-damage clear bonus
     steady_clear_step_penalty: float = 0.002
-    steady_extra_hurt_penalty: float = 0.30
-    steady_no_hit_clear_bonus: float = 0.70
+    steady_extra_hurt_penalty: float = 0.40
+    steady_no_hit_clear_bonus: float = 1.20
+    steady_low_hit_clear_bonus: float = 0.45
 
 
 @dataclass
@@ -545,9 +550,11 @@ class GoalEpisodeTracker:
         seg_steps = self.segment_steps
         seg_hurt = self.segment_hurt
 
-        # Steady style amplifies damage avoidance across all goals
-        if style == CombatStyle.STEADY and hurt_delta > 0.0:
-            reward -= c.steady_extra_hurt_penalty * hurt_delta
+        # Both styles penalize face-tanking trades; Steady amplifies damage avoidance further
+        if hurt_delta > 0.0:
+            reward -= c.base_extra_hurt_penalty * hurt_delta
+            if style == CombatStyle.STEADY:
+                reward -= c.steady_extra_hurt_penalty * hurt_delta
 
         if death or env_term:
             return GoalStepResult(
@@ -620,8 +627,13 @@ class GoalEpisodeTracker:
                     ref = c.speedrun_boss_fast_ref_steps if is_boss_cat else c.speedrun_fast_ref_steps
                     speed_frac = max(0.0, 1.0 - float(seg_steps) / float(max(1, ref)))
                     reward += c.speedrun_fast_clear_bonus * speed_frac
-                elif seg_hurt <= 1e-4:
-                    reward += c.steady_no_hit_clear_bonus
+                    if seg_hurt <= 1e-4:
+                        reward += c.speedrun_no_hit_clear_bonus
+                else:
+                    if seg_hurt <= 1e-4:
+                        reward += c.steady_no_hit_clear_bonus
+                    elif seg_hurt <= 1.0 + 1e-4:
+                        reward += c.steady_low_hit_clear_bonus
                 return GoalStepResult(
                     reward=reward,
                     episode_done=True,

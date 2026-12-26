@@ -6,7 +6,7 @@ import torch
 
 from arbiter.obs import DoorInfo, EntityInfo, PlayerState, RoomSnapshot, cell_center
 from arbiter.protocol import CombatStyle, GoalIntent, GoalKind
-from combat.eval_m3 import evaluate_enemy_type_sensitivity
+from combat.eval_m3 import evaluate_enemy_type_sensitivity, evaluate_obstacle_and_fire_probes
 from combat.goals import (
     GoalEpisodeTracker,
     GoalRewardConfig,
@@ -192,10 +192,10 @@ def test_goal_tracker_hold_and_mid_episode_switch_without_goto_door():
 
 def test_room_catalog_roundtrip_and_weighted_sampling(tmp_path: Path):
     specs = [
-        RoomSpec("normal_1", "normal_1x1", "goto d.1", 1, "n1", 15, 9, 2, (10,), "train"),
-        RoomSpec("normal_2", "normal_large", "goto d.2", 2, "n2", 28, 9, 4, (10, 12), "train"),
-        RoomSpec("boss_2011", "boss", "goto s.boss.2011", 2011, "Duke", 15, 9, 1, (67,), "train"),
-        RoomSpec("miniboss_2000", "miniboss", "goto s.miniboss.2000", 2000, "Wrath", 15, 9, 1, (48,), "eval"),
+        RoomSpec("normal_1", "normal_1x1", "goto d.1", 1, "n1", 15, 9, 2, (10,), "train", shape=2),
+        RoomSpec("normal_2", "normal_large", "goto d.2", 2, "n2", 28, 16, 6, (10, 12), "train", shape=9),
+        RoomSpec("boss_2011", "boss", "goto s.boss.2011", 2011, "Duke", 15, 9, 1, (67,), "train", shape=1),
+        RoomSpec("miniboss_2000", "miniboss", "goto s.miniboss.2000", 2000, "Wrath", 15, 9, 1, (48,), "eval", shape=1),
     ]
     cat = RoomCatalog(specs)
     p = cat.save(tmp_path / "cat.json")
@@ -210,16 +210,34 @@ def test_room_catalog_roundtrip_and_weighted_sampling(tmp_path: Path):
     assert spec_boss.category == "boss" and clr_boss is False
     spec_clr, clr_flag = train_cat.sample_weighted(rng, {"cleared_obstacle": 1.0})
     assert spec_clr.category in ("normal_1x1", "normal_large") and clr_flag is True
+    spec_nar, _ = train_cat.sample_weighted(rng, {"normal_narrow": 1.0})
+    assert spec_nar.shape == 2
+    spec_l, _ = train_cat.sample_weighted(rng, {"normal_lshape": 1.0})
+    assert spec_l.shape == 9
+    spec_cr, _ = train_cat.sample_weighted(rng, {"normal_crowded": 1.0})
+    assert spec_cr.enemy_count >= 5
 
 
 def test_m3_warmstart_ppo_update_and_enemy_variant_sensitivity(tmp_path: Path):
     torch.manual_seed(99)
-    m2_policy = CombatPolicy(PolicyConfig(hidden_dim=64, entity_dim=32, use_gru=True, use_aux_nav=False))
-    m2_opt = torch.optim.Adam(m2_policy.parameters(), lr=1e-3)
-    m2_ckpt = save_checkpoint(
-        tmp_path / "m2_best.pt",
-        policy=m2_policy,
-        optimizer=m2_opt,
+    # Test cross-architecture warm-start from legacy (10-ch canvas, 28-dim entity, anim_emb, no local_crop)
+    legacy_policy = CombatPolicy(
+        PolicyConfig(
+            hidden_dim=64,
+            entity_dim=32,
+            use_gru=True,
+            use_aux_nav=False,
+            use_anim_emb=True,
+            use_local_crop=False,
+            canvas_channels=10,
+            entity_num_dim=28,
+        )
+    )
+    legacy_opt = torch.optim.Adam(legacy_policy.parameters(), lr=1e-3)
+    legacy_ckpt = save_checkpoint(
+        tmp_path / "m3_legacy.pt",
+        policy=legacy_policy,
+        optimizer=legacy_opt,
         cfg=PPOConfig(hidden_dim=64, entity_dim=32, device="cpu"),
         global_steps=1000,
         update_idx=10,
@@ -227,9 +245,13 @@ def test_m3_warmstart_ppo_update_and_enemy_variant_sensitivity(tmp_path: Path):
     )
 
     m3_policy = CombatPolicy(PolicyConfig(hidden_dim=64, entity_dim=32, use_gru=True, use_aux_nav=True))
-    load_warmstart_weights(m3_policy, m2_ckpt, torch.device("cpu"))
+    assert m3_policy.anim_emb is None and m3_policy.local_cnn is not None
+    ws = load_warmstart_weights(m3_policy, legacy_ckpt, torch.device("cpu"))
+    assert "canvas_cnn.0.weight" in ws["_warmstart_info"]["adapted_keys"]
+    assert "entity_enc.0.weight" in ws["_warmstart_info"]["adapted_keys"]
+    assert "fusion.0.weight" in ws["_warmstart_info"]["adapted_keys"]
     assert m3_policy.aux_nav_head is not None
-    torch.testing.assert_close(m3_policy.move_head.weight, m2_policy.move_head.weight)
+    torch.testing.assert_close(m3_policy.move_head.weight, legacy_policy.move_head.weight)
 
     m3_cfg = M3PPOConfig(
         num_envs=2,
@@ -278,10 +300,20 @@ def test_m3_warmstart_ppo_update_and_enemy_variant_sensitivity(tmp_path: Path):
     assert all(np.isfinite(v) for v in stats.values())
     assert stats["aux_nav_loss"] > 0.0 and stats["aux_aim_loss"] > 0.0
 
-    # Counterfactual sensitivity probe must respond strictly (>0) to enemy variant/height changes
+    # Counterfactual sensitivity & rock/fire probes must respond strictly (>0)
     sens = evaluate_enemy_type_sensitivity(m3_policy, device="cpu")
     assert sens["pair_total_variation"]["BoomFly_vs_RedBoomFly"]["move_tv"] > 0.0
     assert sens["pair_total_variation"]["Monstro_ground_vs_Monstro_air"]["move_tv"] > 0.0
+
+    probes = evaluate_obstacle_and_fire_probes(m3_policy, device="cpu")
+    assert probes["rock_wall_3cell"]["open_los_clear"] == 1.0
+    assert probes["rock_wall_3cell"]["rock_los_clear"] == 0.0
+    assert probes["rock_wall_3cell"]["rock_aim_label"] == 0
+    assert probes["rock_wall_3cell"]["move_tv"] > 0.0
+    assert probes["pit_3cell"]["pit_los_clear"] == 1.0
+    assert probes["adjacent_fire_type33"]["fire_env_hazard_flag"] == 1.0
+    assert probes["adjacent_fire_type33"]["fire_canvas_hazard"] == 1.0
+    assert probes["adjacent_fire_type33"]["move_tv"] > 0.0
 
 
 def test_speedrun_vs_steady_clear_rewards_and_goal_encoding():

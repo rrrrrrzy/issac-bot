@@ -6,10 +6,13 @@ from typing import Mapping, Tuple
 
 import torch
 from torch import nn
+import torch.nn.functional as F
 from torch.distributions import Categorical
 
 from .obs_encoder import (
     CANVAS_CHANNELS,
+    CANVAS_H,
+    CANVAS_W,
     ENTITY_ANIM_BUCKETS,
     ENTITY_KIND_BUCKETS,
     ENTITY_NUM_DIM,
@@ -22,6 +25,8 @@ from .obs_encoder import (
 
 MOVE_CLASSES = 9
 SHOOT_CLASSES = 5
+LOCAL_CROP_RADIUS = 3  # 7x7 un-downsampled player-centered crop (exact 1-cell rock/fire resolution)
+LOCAL_CROP_SIZE = 2 * LOCAL_CROP_RADIUS + 1  # 7
 
 
 @dataclass(frozen=True)
@@ -32,6 +37,10 @@ class PolicyConfig:
     n_attn_heads: int = 4
     use_gru: bool = True
     use_aux_nav: bool = False
+    use_anim_emb: bool = False
+    use_local_crop: bool = True
+    canvas_channels: int = CANVAS_CHANNELS
+    entity_num_dim: int = ENTITY_NUM_DIM
 
     def to_dict(self) -> dict[str, int | bool]:
         out: dict[str, int | bool] = {
@@ -40,6 +49,10 @@ class PolicyConfig:
             "n_queries": self.n_queries,
             "n_attn_heads": self.n_attn_heads,
             "use_gru": self.use_gru,
+            "use_anim_emb": self.use_anim_emb,
+            "use_local_crop": self.use_local_crop,
+            "canvas_channels": self.canvas_channels,
+            "entity_num_dim": self.entity_num_dim,
         }
         if self.use_aux_nav:
             out["use_aux_nav"] = True
@@ -47,6 +60,8 @@ class PolicyConfig:
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, object]) -> "PolicyConfig":
+        # Backwards-compatible defaults for legacy M3 v2/v3/v4 checkpoints
+        is_legacy = "use_local_crop" not in raw and "canvas_channels" not in raw
         return cls(
             hidden_dim=int(raw.get("hidden_dim", 256)),
             entity_dim=int(raw.get("entity_dim", 96)),
@@ -54,6 +69,10 @@ class PolicyConfig:
             n_attn_heads=int(raw.get("n_attn_heads", 4)),
             use_gru=bool(raw.get("use_gru", True)),
             use_aux_nav=bool(raw.get("use_aux_nav", False)),
+            use_anim_emb=bool(raw.get("use_anim_emb", True if is_legacy else False)),
+            use_local_crop=bool(raw.get("use_local_crop", False if is_legacy else True)),
+            canvas_channels=int(raw.get("canvas_channels", 10 if is_legacy else CANVAS_CHANNELS)),
+            entity_num_dim=int(raw.get("entity_num_dim", 28 if is_legacy else ENTITY_NUM_DIM)),
         )
 
 
@@ -86,13 +105,17 @@ class CombatPolicy(nn.Module):
         )
 
         # Entity token encoder + player-conditioned multi-query attention
-        # Encodes type, variant, kind, anim_id plus 28 geometric/telegraph/height features
+        # Encodes type, variant, kind plus geometric/LOS/env_hazard/height/sprite_frame features
+        # (anim_emb is disabled by default since training anim_id is 0 and local Lua lacks anim names)
+        c_ch = self.config.canvas_channels
+        e_num_dim = self.config.entity_num_dim
         self.type_emb = nn.Embedding(ENTITY_TYPE_BUCKETS, 24)
         self.variant_emb = nn.Embedding(ENTITY_VARIANT_BUCKETS, 12)
         self.kind_emb = nn.Embedding(ENTITY_KIND_BUCKETS, 8)
-        self.anim_emb = nn.Embedding(ENTITY_ANIM_BUCKETS, 12)
+        self.anim_emb = nn.Embedding(ENTITY_ANIM_BUCKETS, 12) if self.config.use_anim_emb else None
+        ent_in_dim = e_num_dim + 24 + 12 + 8 + (12 if self.config.use_anim_emb else 0)
         self.entity_enc = nn.Sequential(
-            nn.Linear(ENTITY_NUM_DIM + 24 + 12 + 8 + 12, ed),
+            nn.Linear(ent_in_dim, ed),
             nn.LayerNorm(ed),
             nn.GELU(),
             nn.Linear(ed, ed),
@@ -108,9 +131,9 @@ class CombatPolicy(nn.Module):
             batch_first=True,
         )
 
-        # Full-room 16x28 canvas CNN (sees every wall, rock, pit, door, player, and goal cell)
+        # Full-room 16x28 canvas CNN (sees every wall, rock, pit, fire, enemy, proj, door, player, goal)
         self.canvas_cnn = nn.Sequential(
-            nn.Conv2d(CANVAS_CHANNELS, 32, kernel_size=3, padding=1),      # 16x28 -> 16x28
+            nn.Conv2d(c_ch, 32, kernel_size=3, padding=1),                 # 16x28 -> 16x28
             nn.GELU(),
             nn.Conv2d(32, 48, kernel_size=3, stride=2, padding=1),         # 16x28 -> 8x14
             nn.GELU(),
@@ -124,8 +147,26 @@ class CombatPolicy(nn.Module):
             nn.GELU(),
         )
 
+        # Un-downsampled player-centered 7x7 high-resolution local CNN (exact 1-cell rock/fire/LOS awareness)
+        if self.config.use_local_crop:
+            self.local_cnn = nn.Sequential(
+                nn.Conv2d(c_ch, 32, kernel_size=3, padding=1),             # 7x7 -> 7x7
+                nn.GELU(),
+                nn.Conv2d(32, 32, kernel_size=3, padding=0),               # 7x7 -> 5x5
+                nn.GELU(),
+                nn.Conv2d(32, 32, kernel_size=3, padding=0),               # 5x5 -> 3x3
+                nn.GELU(),
+                nn.Flatten(),
+                nn.Linear(32 * 3 * 3, 64),
+                nn.LayerNorm(64),
+                nn.GELU(),
+            )
+            self.register_buffer("_crop_offs", torch.arange(LOCAL_CROP_SIZE, dtype=torch.long), persistent=False)
+        else:
+            self.local_cnn = None
+
         # Fusion -> temporal GRU -> Actor / Critic / Aux heads
-        fused_in = 128 + nq * ed + 128
+        fused_in = 128 + nq * ed + 128 + (64 if self.config.use_local_crop else 0)
         self.fusion = nn.Sequential(
             nn.Linear(fused_in, d),
             nn.LayerNorm(d),
@@ -155,22 +196,39 @@ class CombatPolicy(nn.Module):
     def init_hidden(self, batch_size: int, device: torch.device) -> torch.Tensor:
         return torch.zeros((1, batch_size, self.config.hidden_dim), dtype=torch.float32, device=device)
 
+    def _extract_local_crop(self, canvas: torch.Tensor) -> torch.Tensor:
+        """Extract exact un-downsampled 7x7 player-centered patch from full-room (N, C, H, W) canvas."""
+        n, _c, _h, w = canvas.shape
+        r = LOCAL_CROP_RADIUS
+        player_plane = canvas[:, 8]  # (N, H, W)
+        flat_idx = player_plane.reshape(n, -1).argmax(dim=-1)
+        has_player = (player_plane.reshape(n, -1).sum(dim=-1) > 0.5).to(canvas.dtype).view(n, 1, 1, 1)
+        pr = torch.div(flat_idx, w, rounding_mode="floor")
+        pc = flat_idx % w
+
+        padded = F.pad(canvas, (r, r, r, r), mode="constant", value=0.0)
+        offs = self._crop_offs  # (7,)
+        rows = pr[:, None, None] + offs[None, :, None]       # (N, 7, 1)
+        cols = pc[:, None, None] + offs[None, None, :]       # (N, 1, 7)
+        b_idx = torch.arange(n, device=canvas.device)[:, None, None]
+        crop = padded[b_idx, :, rows, cols].permute(0, 3, 1, 2).contiguous()  # (N, C, 7, 7)
+        return crop * has_player
+
     def encode_frame(self, obs: Mapping[str, torch.Tensor]) -> torch.Tensor:
         """Encode flat batch of frames (N, ...) -> (N, hidden_dim)."""
         player_in = torch.cat([obs["player"], obs["prev_action"], obs["goal"]], dim=-1)
         p_feat = self.player_enc(player_in)
 
-        e_in = torch.cat(
-            [
-                obs["entities"],
-                self.type_emb(obs["entity_type"]),
-                self.variant_emb(obs["entity_variant"]),
-                self.kind_emb(obs["entity_kind"]),
-                self.anim_emb(obs["entity_anim"]),
-            ],
-            dim=-1,
-        )
-        e_tok = self.entity_enc(e_in)  # (N, M, ed)
+        ent_num = obs["entities"][..., : self.config.entity_num_dim]
+        e_parts = [
+            ent_num,
+            self.type_emb(obs["entity_type"]),
+            self.variant_emb(obs["entity_variant"]),
+            self.kind_emb(obs["entity_kind"]),
+        ]
+        if self.anim_emb is not None:
+            e_parts.append(self.anim_emb(obs["entity_anim"]))
+        e_tok = self.entity_enc(torch.cat(e_parts, dim=-1))  # (N, M, ed)
         n = e_tok.shape[0]
         # Prepend learned null token so attention is always well-defined even with 0 entities
         null_tok = self.null_entity.expand(n, 1, -1)
@@ -181,8 +239,12 @@ class CombatPolicy(nn.Module):
         q = self.queries.unsqueeze(0) + self.player_to_query(p_feat).unsqueeze(1)  # (N, nq, ed)
         e_summary, _ = self.entity_attn(q, kv, kv, key_padding_mask=key_pad, need_weights=False)
 
-        c_feat = self.canvas_cnn(obs["canvas"])
-        fused = self.fusion(torch.cat([p_feat, e_summary.flatten(1), c_feat], dim=-1))
+        canvas_in = obs["canvas"][:, : self.config.canvas_channels]
+        c_feat = self.canvas_cnn(canvas_in)
+        fuse_parts = [p_feat, e_summary.flatten(1), c_feat]
+        if self.local_cnn is not None:
+            fuse_parts.append(self.local_cnn(self._extract_local_crop(canvas_in)))
+        fused = self.fusion(torch.cat(fuse_parts, dim=-1))
         return fused
 
     def forward_step(

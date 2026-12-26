@@ -14,7 +14,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from isaac_bridge.abplus import EMPTY_LUA, ROOM_LUA
+from isaac_bridge.abplus import EMPTY_LUA, ROOM_LUA, lua_stats
 from isaac_bridge.abplus_geometry import walk_grid
 from isaac_bridge.batch_gym import _Slot
 from isaac_bridge.disk_state import DiskState, Tape
@@ -39,6 +39,7 @@ class RoomSpec:
     enemy_count: int
     enemy_types: tuple[int, ...]
     split: str     # "train" | "eval"
+    shape: int = 1  # AB+ room shape (1=1x1, 2/3=narrow, 4..8=2x1/1x2/2x2, 9..12=L-shape)
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -58,6 +59,7 @@ class RoomSpec:
             enemy_count=int(raw.get("enemy_count", 1)),
             enemy_types=tuple(int(x) for x in raw.get("enemy_types", ())),
             split=str(raw.get("split", "train")),
+            shape=int(raw.get("shape", 1)),
         )
 
 
@@ -69,6 +71,11 @@ class RoomCatalog:
         self.by_category: dict[str, list[RoomSpec]] = defaultdict(list)
         for r in self.rooms:
             self.by_category[r.category].append(r)
+        # Fine-grained sub-pools for narrow (shape 2/3), L-shape (shape 9..12), and crowded rooms
+        normal_all = self.by_category.get("normal_1x1", []) + self.by_category.get("normal_large", [])
+        self.narrow_rooms: list[RoomSpec] = [r for r in normal_all if r.shape in (2, 3)]
+        self.lshape_rooms: list[RoomSpec] = [r for r in normal_all if r.shape in (9, 10, 11, 12)]
+        self.crowded_rooms: list[RoomSpec] = [r for r in normal_all if r.enemy_count >= 5]
 
     def __len__(self) -> int:
         return len(self.rooms)
@@ -97,9 +104,17 @@ class RoomCatalog:
     ) -> tuple[RoomSpec, bool]:
         """Sample a (RoomSpec, cleared_flag) pair according to category weights.
 
-        Special weight key `"cleared_obstacle"` samples from `normal_large` + `normal_1x1`
-        and sets `cleared_flag=True` so the room is emptied for full-room obstacle navigation.
+        Special weight keys:
+          - `"cleared_obstacle"`: samples from `normal_large` + `normal_1x1` with `cleared_flag=True`
+          - `"normal_narrow"`: samples from narrow rooms (shape 2/3)
+          - `"normal_lshape"`: samples from L-shaped large rooms (shape 9..12)
+          - `"normal_crowded"`: samples from crowded multi-enemy rooms (enemy_count >= 5)
         """
+        special_pools = {
+            "normal_narrow": self.narrow_rooms,
+            "normal_lshape": self.lshape_rooms,
+            "normal_crowded": self.crowded_rooms,
+        }
         keys: list[str] = []
         probs: list[float] = []
         for k, w in weights.items():
@@ -108,6 +123,10 @@ class RoomCatalog:
             if k == "cleared_obstacle":
                 pool_len = len(self.by_category.get("normal_large", ())) + len(self.by_category.get("normal_1x1", ()))
                 if pool_len > 0:
+                    keys.append(k)
+                    probs.append(float(w))
+            elif k in special_pools:
+                if special_pools[k]:
                     keys.append(k)
                     probs.append(float(w))
             elif self.by_category.get(k):
@@ -127,6 +146,10 @@ class RoomCatalog:
             if large and (not small or float(rng.random()) < 0.65):
                 return large[int(rng.integers(0, len(large)))], True
             return small[int(rng.integers(0, len(small)))], True
+
+        if chosen in special_pools:
+            bucket = special_pools[chosen]
+            return bucket[int(rng.integers(0, len(bucket)))], False
 
         bucket = self.by_category[chosen]
         return bucket[int(rng.integers(0, len(bucket)))], False
@@ -248,6 +271,7 @@ def build_real_room_catalog(
                 "gh": gh,
                 "enemy_count": len(enemies),
                 "enemy_types": sorted({int(e["type"]) for e in enemies}),
+                "shape": int(item.get("shape", 1)),
             }
         )
 
@@ -334,6 +358,8 @@ class GotoRoomSlot(_Slot):
         cleared = bool(spec.get("cleared", False))
         player_hp = int(spec.get("player_hp", 6))
         boss_hp_fraction = float(np.clip(float(spec.get("boss_hp_fraction", 1.0)), 0.05, 1.0))
+        stats_offsets = spec.get("stats")
+        stats_lua = lua_stats(stats_offsets) if stats_offsets is not None else ""
 
         # Periodically restart run so debug level memory stays lean
         self._goto_loads += 1
@@ -387,7 +413,7 @@ class GotoRoomSlot(_Slot):
                         player_hp=min(player_hp, 6),
                         soul=max(0, player_hp - 6),
                         boss_hp_fraction=boss_hp_fraction,
-                        stats="",
+                        stats=stats_lua,
                         rng_seed=cur_seed,
                         bombs=1,
                         lineage_mode=3,

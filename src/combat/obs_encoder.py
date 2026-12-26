@@ -25,17 +25,18 @@ from arbiter.obs import cell_center, cell_of_pos
 from arbiter.protocol import CombatStyle, GoalIntent, GoalKind
 
 MAX_ENTITIES = 64
-CANVAS_CHANNELS = 10  # inside, solid, pit, destr, hazard, door, door_open, walkable, player_pos, goal_pos
+CANVAS_CHANNELS = 13  # inside, solid, pit, destr, hazard, door, door_open, walkable, player_pos, goal_pos, enemy_map, proj_map, env_hazard_map
 CANVAS_H = V3.CANVAS_H  # 16
 CANVAS_W = V3.CANVAS_W  # 28
 PLAYER_DIM = 24
-ENTITY_NUM_DIM = 28  # 22 geometry/flags + champion(2) + height + fall + sprite_frame + flip_x
+ENTITY_NUM_DIM = 30  # 22 geometry/flags + champion(2) + height + fall + sprite_frame + flip_x + los_clear + is_env_hazard
 PREV_ACTION_DIM = V3.HEAD_SIZES[0] + V3.HEAD_SIZES[1]  # 9 + 5 = 14
 GOAL_DIM = 8  # [clear, goto_cell, style_speedrun, hold, rel_tx, rel_ty, dist, active]
 ENTITY_TYPE_BUCKETS = 1024
 ENTITY_VARIANT_BUCKETS = 64
 ENTITY_KIND_BUCKETS = 16
 ENTITY_ANIM_BUCKETS = 256
+FIREPLACE_ENTITY_TYPE = 33
 
 # Precomputed P column indices
 _P_X = V3.col(V3.P_COLS, "x")
@@ -168,11 +169,12 @@ def _decode_room_canvas(
     player_cell: tuple[int, int] | None,
     goal_cell: tuple[int, int] | None,
 ) -> np.ndarray:
-    """Vectorized full-room 16x28 visible-v3 canvas decoding -> (10, 16, 28) float32.
+    """Vectorized full-room 16x28 visible-v3 canvas decoding -> (13, 16, 28) float32.
 
     Channels:
       0: inside, 1: solid, 2: pit, 3: destructible, 4: hazard,
-      5: door, 6: door_open (unlocked), 7: walkable, 8: player_pos, 9: goal_pos
+      5: door, 6: door_open (unlocked), 7: walkable, 8: player_pos, 9: goal_pos,
+      10: enemy_map, 11: proj_map, 12: env_hazard_map
     """
     w0 = np.rint(canvas_raw[:, :, 0]).astype(np.int32)
     inside = (w0 & 1).astype(np.float32)
@@ -188,33 +190,119 @@ def _decode_room_canvas(
     else:
         walkable = ((w0 & 1) == 1) & (((w0 >> 4) & 1) == 0) & (((w0 >> 5) & 1) == 0) & (coll == 0)
 
-    player_pos = np.zeros((CANVAS_H, CANVAS_W), dtype=np.float32)
+    out = np.zeros((CANVAS_CHANNELS, CANVAS_H, CANVAS_W), dtype=np.float32)
+    out[0] = inside
+    out[1] = solid
+    out[2] = pit
+    out[3] = destr
+    out[4] = hazard
+    out[5] = door
+    out[6] = door_open
+    out[7] = walkable.astype(np.float32)
+
     if player_cell is not None:
         pc, pr = player_cell
         if 0 <= pc < CANVAS_W and 0 <= pr < CANVAS_H:
-            player_pos[pr, pc] = 1.0
+            out[8, pr, pc] = 1.0
 
-    goal_pos = np.zeros((CANVAS_H, CANVAS_W), dtype=np.float32)
     if goal_cell is not None:
         gc, gr = goal_cell
         if 0 <= gc < CANVAS_W and 0 <= gr < CANVAS_H:
-            goal_pos[gr, gc] = 1.0
+            out[9, gr, gc] = 1.0
 
-    return np.stack(
-        [
-            inside,
-            solid,
-            pit,
-            destr,
-            hazard,
-            door,
-            door_open,
-            walkable.astype(np.float32),
-            player_pos,
-            goal_pos,
-        ],
-        axis=0,
-    )
+    return out
+
+
+def _compute_los_clear_batch(
+    px: float,
+    py: float,
+    pcol: int,
+    prow: int,
+    ex: np.ndarray,
+    ey: np.ndarray,
+    ecols: np.ndarray,
+    erows: np.ndarray,
+    solid_grid: np.ndarray,
+    inside_grid: np.ndarray,
+    gw_i: int,
+    gh_i: int,
+) -> np.ndarray:
+    """Vectorized line-of-sight check from player to each entity.
+
+    A tear is blocked by intermediate cells with `solid > 0.5` or `inside < 0.5`,
+    while `pit` cells do NOT block tears. Start and endpoint cells are excluded.
+    """
+    n = len(ex)
+    if n == 0:
+        return np.zeros((0,), dtype=np.float32)
+    dx = ex - px
+    dy = ey - py
+    dist = np.hypot(dx, dy)
+    max_dist = float(dist.max())
+    n_steps = min(40, max(2, int(np.ceil(max_dist / 12.0))))
+    # Sample strictly interior fractions along segment (0, 1)
+    ts = np.linspace(0.0, 1.0, n_steps + 2, dtype=np.float32)[1:-1]  # (S,)
+    sx = px + dx[:, None] * ts[None, :]  # (N, S)
+    sy = py + dy[:, None] * ts[None, :]  # (N, S)
+    sc = np.clip(np.rint(sx / float(V3.CELL) - 0.5).astype(np.int32), 0, gw_i - 1)
+    sr = np.clip(np.rint(sy / float(V3.CELL) - 0.5).astype(np.int32), 0, gh_i - 1)
+
+    is_endpoint = ((sc == pcol) & (sr == prow)) | ((sc == ecols[:, None]) & (sr == erows[:, None]))
+    blocked_cell = (solid_grid[sr, sc] > 0.5) | (inside_grid[sr, sc] < 0.5)
+    blocked = np.any(blocked_cell & (~is_endpoint), axis=1)
+    return (~blocked).astype(np.float32)
+
+
+def _compute_wall_distances(
+    px: float,
+    py: float,
+    pcol: int,
+    prow: int,
+    inside_grid: np.ndarray,
+    gw_i: int,
+    gh_i: int,
+) -> tuple[float, float, float, float]:
+    """Compute true 4-way interior wall distances along the player's current row/column.
+
+    Correctly handles narrow rooms (shape=2/3) and concave L-shaped rooms (shape=9..12)
+    by scanning contiguous `inside > 0.5` cells from `(pcol, prow)`.
+    """
+    cell = float(V3.CELL)
+    row_in = inside_grid[prow, :gw_i] > 0.5
+    if bool(row_in[pcol]):
+        min_c = pcol
+        while min_c > 0 and bool(row_in[min_c - 1]):
+            min_c -= 1
+        max_c = pcol
+        while max_c + 1 < gw_i and bool(row_in[max_c + 1]):
+            max_c += 1
+    else:
+        xs = np.flatnonzero(row_in)
+        if xs.size > 0:
+            min_c, max_c = int(xs[0]), int(xs[-1])
+        else:
+            min_c, max_c = 1, max(1, gw_i - 2)
+
+    col_in = inside_grid[:gh_i, pcol] > 0.5
+    if bool(col_in[prow]):
+        min_r = prow
+        while min_r > 0 and bool(col_in[min_r - 1]):
+            min_r -= 1
+        max_r = prow
+        while max_r + 1 < gh_i and bool(col_in[max_r + 1]):
+            max_r += 1
+    else:
+        ys = np.flatnonzero(col_in)
+        if ys.size > 0:
+            min_r, max_r = int(ys[0]), int(ys[-1])
+        else:
+            min_r, max_r = 1, max(1, gh_i - 2)
+
+    left_d = (px - min_c * cell) / 520.0
+    right_d = ((max_c + 1) * cell - px) / 520.0
+    top_d = (py - min_r * cell) / 520.0
+    bot_d = ((max_r + 1) * cell - py) / 520.0
+    return left_d, right_d, top_d, bot_d
 
 
 def _bucket_variant(variants: np.ndarray) -> np.ndarray:
@@ -309,6 +397,52 @@ def encode_v3_dict(
         is_tear = (kinds == V3.ENTITY_KIND["tear"]).astype(np.float32)
         is_laser = (kinds == V3.ENTITY_KIND["laser"]).astype(np.float32)
         is_pickup = (kinds == V3.ENTITY_KIND["pickup"]).astype(np.float32)
+        cdmg = e_sub[:, _E_CDMG]
+
+        # Non-enemy environmental damage/blocking entities (lit fireplaces type=33 cdmg>0, red/blue fires, spikes)
+        is_env_hazard_mask = (
+            (cdmg > 0.0)
+            & (is_enemy < 0.5)
+            & (is_proj < 0.5)
+            & (is_tear < 0.5)
+            & (is_laser < 0.5)
+            & (is_pickup < 0.5)
+        )
+        is_env_hazard = is_env_hazard_mask.astype(np.float32)
+
+        ecols = np.clip(np.rint(ex / float(V3.CELL) - 0.5).astype(np.int32), 0, gw_i - 1)
+        erows = np.clip(np.rint(ey / float(V3.CELL) - 0.5).astype(np.int32), 0, gh_i - 1)
+
+        # Rasterize environmental hazards (especially lit fires) into canvas hazard/solid/walkable/env_hazard_map
+        if np.any(is_env_hazard_mask):
+            hz_idx = np.flatnonzero(is_env_hazard_mask)
+            hz_r = erows[hz_idx]
+            hz_c = ecols[hz_idx]
+            canvas[4, hz_r, hz_c] = 1.0   # hazard channel
+            canvas[12, hz_r, hz_c] = 1.0  # dedicated env_hazard_map channel
+            # Lit fireplaces (type=33) also block walking and tears until extinguished
+            fire_idx = hz_idx[types[hz_idx] == FIREPLACE_ENTITY_TYPE]
+            if fire_idx.size > 0:
+                fr = erows[fire_idx]
+                fc = ecols[fire_idx]
+                canvas[1, fr, fc] = 1.0   # solid channel
+                canvas[7, fr, fc] = 0.0   # non-walkable
+
+        hostile_mask = (is_vuln > 0.5) | (can_shut > 0.5) | ((is_enemy > 0.5) & (kinds == V3.ENTITY_KIND["npc"]))
+        proj_mask = (is_proj > 0.5) | (is_laser > 0.5)
+
+        # Rasterize enemies and enemy projectiles onto full-room canvas so CNN & 7x7 local crop see terrain+entities together
+        if np.any(hostile_mask):
+            np.add.at(canvas[10], (erows[hostile_mask], ecols[hostile_mask]), 1.0)
+            np.clip(canvas[10], 0.0, 1.0, out=canvas[10])
+        if np.any(proj_mask):
+            np.add.at(canvas[11], (erows[proj_mask], ecols[proj_mask]), 1.0)
+            np.clip(canvas[11], 0.0, 1.0, out=canvas[11])
+
+        # Explicit per-entity line-of-sight (solid & outside walls block tears; pits do NOT)
+        los_clear = _compute_los_clear_batch(
+            px, py, p_cell[0], p_cell[1], ex, ey, ecols, erows, canvas[1], canvas[0], gw_i, gh_i
+        )
 
         aligned_h = np.exp(-np.abs(dy) / 28.0).astype(np.float32)
         aligned_v = np.exp(-np.abs(dx) / 28.0).astype(np.float32)
@@ -327,7 +461,7 @@ def encode_v3_dict(
         ent_num[:n_ent, 7] = np.clip((evx - pvx) / 10.0, -8.0, 8.0)
         ent_num[:n_ent, 8] = np.clip((evy - pvy) / 10.0, -8.0, 8.0)
         ent_num[:n_ent, 9] = np.clip(e_sub[:, _E_SIZE] / 20.0, 0.0, 8.0)
-        ent_num[:n_ent, 10] = np.clip(e_sub[:, _E_CDMG] / 2.0, 0.0, 8.0)
+        ent_num[:n_ent, 10] = np.clip(cdmg / 2.0, 0.0, 8.0)
         ent_num[:n_ent, 11] = np.clip(e_sub[:, _E_BOSS_HP], 0.0, 1.0)
         ent_num[:n_ent, 12] = is_enemy
         ent_num[:n_ent, 13] = is_vuln
@@ -345,6 +479,8 @@ def encode_v3_dict(
         ent_num[:n_ent, 25] = np.clip(e_sub[:, _E_FALL] / 20.0, -4.0, 4.0)
         ent_num[:n_ent, 26] = np.clip(e_sub[:, _E_SPRITE_FRAME] / 30.0, 0.0, 4.0)
         ent_num[:n_ent, 27] = (e_sub[:, _E_FLIP_X] > 0.5).astype(np.float32)
+        ent_num[:n_ent, 28] = los_clear
+        ent_num[:n_ent, 29] = is_env_hazard
 
         ent_type[:n_ent] = np.where((types >= 0) & (types < ENTITY_TYPE_BUCKETS), types, ENTITY_TYPE_BUCKETS - 1)
         ent_variant[:n_ent] = _bucket_variant(variants)
@@ -352,16 +488,18 @@ def encode_v3_dict(
         ent_anim[:n_ent] = _bucket_anim(anims)
         ent_mask[:n_ent] = True
 
-        hostile_mask = (is_vuln > 0.5) | (can_shut > 0.5) | ((is_enemy > 0.5) & (kinds == V3.ENTITY_KIND["npc"]))
         enemy_count = int(hostile_mask.sum())
-        proj_count = int(((is_proj > 0.5) | (is_laser > 0.5)).sum())
+        proj_count = int(proj_mask.sum())
 
-        # Public geometry auxiliary aim label: cardinal direction to closest vulnerable enemy
-        vuln_idx = np.where(is_vuln > 0.5)[0]
-        if vuln_idx.size == 0:
-            vuln_idx = np.where(hostile_mask)[0]
-        if vuln_idx.size > 0:
-            best = vuln_idx[int(np.argmin(dist[vuln_idx]))]
+        # Public geometry auxiliary aim label: ONLY supervise closest enemy with clear line-of-sight!
+        # When all enemies are occluded by rocks/solid obstacles, aim_label stays 0 (ignored by aux_aim loss)
+        # so shared representations are never pushed to shoot straight into rocks.
+        los_ok = los_clear > 0.5
+        vuln_los_idx = np.where((is_vuln > 0.5) & los_ok)[0]
+        if vuln_los_idx.size == 0:
+            vuln_los_idx = np.where(hostile_mask & los_ok)[0]
+        if vuln_los_idx.size > 0:
+            best = vuln_los_idx[int(np.argmin(dist[vuln_los_idx]))]
             bdx = float(dx[best])
             bdy = float(dy[best])
             if abs(bdx) >= abs(bdy):
@@ -369,11 +507,10 @@ def encode_v3_dict(
             else:
                 aim_label = 3 if bdy > 0 else 1  # SHOOTDOWN / SHOOTUP
 
-    # Distance to interior room walls (interior spans [CELL, (gw-1)*CELL] x [CELL, (gh-1)*CELL])
-    left_d = (px - V3.CELL) / 520.0
-    right_d = ((gw - 1.0) * V3.CELL - px) / 520.0
-    top_d = (py - V3.CELL) / 520.0
-    bot_d = ((gh - 1.0) * V3.CELL - py) / 520.0
+    # True 4-way interior wall distances along player's current row/column (fixes narrow & L-shaped rooms)
+    left_d, right_d, top_d, bot_d = _compute_wall_distances(
+        px, py, p_cell[0], p_cell[1], canvas[0], gw_i, gh_i
+    )
 
     player = np.array(
         [

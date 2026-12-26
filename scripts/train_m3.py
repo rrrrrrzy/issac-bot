@@ -28,16 +28,21 @@ def main() -> None:
         default="0.0:1.0",
         help="Stepped Boss/Miniboss HP curriculum, e.g. '0.0:0.25,0.25:0.55,0.55:1.0'",
     )
-    parser.add_argument("--w-normal-1x1", type=float, default=0.32)
-    parser.add_argument("--w-normal-large", type=float, default=0.28)
-    parser.add_argument("--w-boss", type=float, default=0.16)
-    parser.add_argument("--w-miniboss", type=float, default=0.12)
-    parser.add_argument("--w-cleared", type=float, default=0.12)
+    parser.add_argument("--w-normal-1x1", type=float, default=0.16)
+    parser.add_argument("--w-normal-large", type=float, default=0.16)
+    parser.add_argument("--w-normal-narrow", type=float, default=0.08)
+    parser.add_argument("--w-normal-lshape", type=float, default=0.08)
+    parser.add_argument("--w-normal-crowded", type=float, default=0.10)
+    parser.add_argument("--w-boss", type=float, default=0.22)
+    parser.add_argument("--w-miniboss", type=float, default=0.14)
+    parser.add_argument("--w-cleared", type=float, default=0.06)
+    parser.add_argument("--stats-rand-prob", type=float, default=0.35, help="Probability of randomizing base stats via AbpSetStats")
+    parser.add_argument("--low-hp-start-prob", type=float, default=0.35, help="Probability of low-HP (2..5 half-hearts) start in normal rooms")
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--lr-final", type=float, default=3e-5)
     parser.add_argument("--ent-coef", type=float, default=0.015)
     parser.add_argument("--ent-coef-final", type=float, default=0.004)
-    parser.add_argument("--aux-aim-coef", type=float, default=0.20)
+    parser.add_argument("--aux-aim-coef", type=float, default=0.12)
     parser.add_argument("--aux-nav-coef", type=float, default=0.25)
     parser.add_argument("--ppo-epochs", type=int, default=4)
     parser.add_argument("--minibatch-chunks", type=int, default=32)
@@ -64,11 +69,16 @@ def main() -> None:
         category_weights={
             "normal_1x1": args.w_normal_1x1,
             "normal_large": args.w_normal_large,
+            "normal_narrow": args.w_normal_narrow,
+            "normal_lshape": args.w_normal_lshape,
+            "normal_crowded": args.w_normal_crowded,
             "boss": args.w_boss,
             "miniboss": args.w_miniboss,
             "cleared_obstacle": args.w_cleared,
         },
         boss_hp_curriculum=parse_boss_hp_curriculum(args.boss_hp_curriculum),
+        stats_rand_prob=args.stats_rand_prob,
+        low_hp_start_prob=args.low_hp_start_prob,
         lr=args.lr,
         lr_final=args.lr_final,
         ent_coef=args.ent_coef,

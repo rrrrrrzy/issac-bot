@@ -12,9 +12,11 @@ from combat.eval_m3 import (
     evaluate_arbiter_m3_intervention,
     evaluate_clear_rooms,
     evaluate_enemy_type_sensitivity,
+    evaluate_floor_survival,
     evaluate_goto_cell_rooms,
     evaluate_hold_rooms,
     evaluate_mid_switch_cell_to_cell_rooms,
+    evaluate_obstacle_and_fire_probes,
 )
 from combat.ppo import load_policy_checkpoint
 from combat.room_catalog import RoomCatalog
@@ -41,6 +43,7 @@ def main() -> None:
     parser.add_argument("--device", type=str, default="cuda")
     parser.add_argument("--stochastic", action="store_true")
     parser.add_argument("--arbiter-seed", type=int, default=57)
+    parser.add_argument("--floor-seeds", type=str, default="101,102,103,104,105,106", help="Comma-separated seeds for continuous no-heal floor survival eval (empty to skip)")
     parser.add_argument("--arbiter-bundle-dir", type=str, default="runs/m3_ppo/arbiter_demo")
     parser.add_argument("--out", type=str, default="runs/m3_ppo/eval_report.json")
     args = parser.parse_args()
@@ -117,18 +120,43 @@ def main() -> None:
     report["switch_cell_to_cell"] = _strip_records(sw)
     print(f"  switch_cell_to_cell: turn_resp={sw['turn_response_rate']*100:.1f}% arrival={sw['new_goal_arrival_rate']*100:.1f}%", flush=True)
 
-    print("[eval_m3] 5/6 Counterfactual enemy-type / variant / telegraph sensitivity...", flush=True)
+    print("[eval_m3] 5/7 Counterfactual enemy-type / obstacle LOS / adjacent fire probes...", flush=True)
     sens = evaluate_enemy_type_sensitivity(policy, device=args.device)
+    obs_fire = evaluate_obstacle_and_fire_probes(policy, device=args.device)
     report["enemy_sensitivity"] = sens
+    report["obstacle_and_fire_probes"] = obs_fire
     print("  enemy_sensitivity:", json.dumps(sens["pair_total_variation"], ensure_ascii=False), flush=True)
+    print("  obstacle_and_fire_probes:", json.dumps(obs_fire, ensure_ascii=False), flush=True)
 
-    print(f"[eval_m3] 6/6 M1 Arbiter floor intervention + replay verification (seed={args.arbiter_seed})...", flush=True)
+    print(f"[eval_m3] 6/7 M1 Arbiter floor intervention + replay verification (seed={args.arbiter_seed})...", flush=True)
     arb = evaluate_arbiter_m3_intervention(
         ckpt_path=args.ckpt, out_dir=args.arbiter_bundle_dir, game_seed=args.arbiter_seed,
         port=args.port + 160, device=args.device, deterministic=det,
     )
     report["arbiter_intervention"] = arb
     print("  arbiter_intervention:", json.dumps(arb, indent=2, ensure_ascii=False), flush=True)
+
+    floor_seed_list = [int(s.strip()) for s in args.floor_seeds.split(",") if s.strip()]
+    if floor_seed_list:
+        print(f"[eval_m3] 7/7 Continuous no-heal floor survival (seeds={floor_seed_list})...", flush=True)
+        report["floor_survival"] = {}
+        for idx, st in enumerate((CombatStyle.STEADY, CombatStyle.SPEEDRUN)):
+            flr = evaluate_floor_survival(
+                ckpt_path=args.ckpt,
+                game_seeds=floor_seed_list,
+                style=st,
+                port=args.port + 185 + idx * 12,
+                device=args.device,
+                deterministic=det,
+            )
+            report["floor_survival"][st.value] = _strip_records(flr)
+            print(
+                f"  floor_survival[{st.value:8s}]: cleared={flr['mean_rooms_cleared']:.2f} "
+                f"visited={flr['mean_rooms_visited']:.2f} surv={flr['survival_rate']*100:.1f}% "
+                f"hurt/clr={flr['mean_hurt_per_cleared_room']:.2f} "
+                f"boss_reach={flr['boss_reached_rate']*100:.1f}% boss_clr={flr['boss_cleared_rate']*100:.1f}%",
+                flush=True,
+            )
 
     out_path = Path(args.out).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)

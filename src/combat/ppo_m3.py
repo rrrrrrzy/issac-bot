@@ -43,11 +43,14 @@ from .room_catalog import GotoRoomSlot, RoomCatalog, RoomSpec
 
 def _default_category_weights() -> dict[str, float]:
     return {
-        "normal_1x1": 0.32,
-        "normal_large": 0.28,
-        "boss": 0.16,
-        "miniboss": 0.12,
-        "cleared_obstacle": 0.12,
+        "normal_1x1": 0.16,
+        "normal_large": 0.16,
+        "normal_narrow": 0.08,
+        "normal_lshape": 0.08,
+        "normal_crowded": 0.10,
+        "boss": 0.22,
+        "miniboss": 0.14,
+        "cleared_obstacle": 0.06,
     }
 
 
@@ -121,6 +124,10 @@ class M3PPOConfig:
     # Stepped Boss/Miniboss HP curriculum: tuple of (start_progress_frac, boss_hp_fraction)
     boss_hp_curriculum: tuple[tuple[float, float], ...] = ((0.0, 1.0),)
 
+    # Domain randomization for multi-room/multi-floor generalization
+    stats_rand_prob: float = 0.0
+    low_hp_start_prob: float = 0.35
+
     # PPO optimization
     lr: float = 3e-4
     lr_final: float = 3e-5
@@ -131,7 +138,7 @@ class M3PPOConfig:
     vf_coef: float = 0.5
     ent_coef: float = 0.015
     ent_coef_final: float = 0.004
-    aux_aim_coef: float = 0.20
+    aux_aim_coef: float = 0.12
     aux_nav_coef: float = 0.25
     ppo_epochs: int = 4
     minibatch_chunks: int = 32
@@ -142,6 +149,8 @@ class M3PPOConfig:
     entity_dim: int = 96
     use_gru: bool = True
     use_aux_nav: bool = True
+    use_anim_emb: bool = False
+    use_local_crop: bool = True
 
     # Goal shaping & sampling config
     goal_cfg: GoalRewardConfig = field(default_factory=GoalRewardConfig)
@@ -318,31 +327,58 @@ def load_warmstart_weights(
     device: torch.device,
 ) -> dict[str, Any]:
     """Warm-start CombatPolicy from an exact or legacy checkpoint by transferring all
-    matching-shape parameters (plus shared prefix columns of fusion.0 when applicable)."""
+    matching-shape parameters plus aligned slices of expanded input layers (canvas_cnn.0,
+    entity_enc.0, and fusion.0)."""
     ckpt = torch.load(Path(ckpt_path), map_location=device, weights_only=False)
     src_sd = ckpt["policy_state_dict"]
     dst_sd = policy.state_dict()
     merged: dict[str, torch.Tensor] = {}
     transferred: list[str] = []
-    partial_fusion = False
+    adapted: list[str] = []
 
     for k, dst_v in dst_sd.items():
         if k in src_sd and src_sd[k].shape == dst_v.shape:
             merged[k] = src_sd[k]
             transferred.append(k)
-        elif k == "fusion.0.weight" and k in src_sd and src_sd[k].shape[0] == dst_v.shape[0]:
-            shared_cols = 128 + policy.config.n_queries * policy.config.entity_dim
-            if src_sd[k].shape[1] >= shared_cols and dst_v.shape[1] >= shared_cols:
-                w = dst_v.clone()
-                w[:, :shared_cols] = src_sd[k][:, :shared_cols]
-                w[:, shared_cols:] *= 0.25
+        elif k == "canvas_cnn.0.weight" and k in src_sd:
+            src_w = src_sd[k]
+            if src_w.ndim == 4 and src_w.shape[0] == dst_v.shape[0] and src_w.shape[2:] == dst_v.shape[2:]:
+                c_shared = min(src_w.shape[1], dst_v.shape[1])
+                w = dst_v.clone() * 0.1
+                w[:, :c_shared] = src_w[:, :c_shared]
                 merged[k] = w
-                partial_fusion = True
+                adapted.append(k)
+        elif k == "entity_enc.0.weight" and k in src_sd:
+            src_w = src_sd[k]
+            if src_w.ndim == 2 and src_w.shape[0] == dst_v.shape[0]:
+                # Align numeric columns (e.g. 28 -> 30) and embedding columns (type 24 + variant 12 + kind 8)
+                src_cfg = ckpt.get("policy_config", {})
+                src_use_anim = bool(src_cfg.get("use_anim_emb", "anim_emb.weight" in src_sd))
+                src_num = int(src_cfg.get("entity_num_dim", src_w.shape[1] - (56 if src_use_anim else 44)))
+                dst_num = policy.config.entity_num_dim
+                w = dst_v.clone() * 0.1
+                n_copy = min(max(0, src_num), dst_num)
+                if n_copy > 0:
+                    w[:, :n_copy] = src_w[:, :n_copy]
+                # Copy type(24) + variant(12) + kind(8) = 44 embedding cols
+                if src_num >= 0 and src_num + 44 <= src_w.shape[1] and dst_num + 44 <= dst_v.shape[1]:
+                    w[:, dst_num : dst_num + 44] = src_w[:, src_num : src_num + 44]
+                merged[k] = w
+                adapted.append(k)
+        elif k == "fusion.0.weight" and k in src_sd and src_sd[k].shape[0] == dst_v.shape[0]:
+            c_shared = min(src_sd[k].shape[1], dst_v.shape[1])
+            w = dst_v.clone() * 0.15
+            w[:, :c_shared] = src_sd[k][:, :c_shared]
+            merged[k] = w
+            adapted.append(k)
 
     policy.load_state_dict(merged, strict=False)
     if len(transferred) < 8:
         raise RuntimeError(f"Warm-start checkpoint {ckpt_path} had too few matching keys ({len(transferred)})")
-    ckpt["_warmstart_info"] = {"transferred_keys": len(transferred), "partial_fusion": partial_fusion}
+    ckpt["_warmstart_info"] = {
+        "transferred_keys": len(transferred),
+        "adapted_keys": adapted,
+    }
     return ckpt
 
 
@@ -540,6 +576,8 @@ def train_m3_ppo(
         entity_dim=cfg.entity_dim,
         use_gru=cfg.use_gru,
         use_aux_nav=cfg.use_aux_nav,
+        use_anim_emb=cfg.use_anim_emb,
+        use_local_crop=cfg.use_local_crop,
     )
     policy = CombatPolicy(p_cfg).to(device)
     optimizer = torch.optim.Adam(policy.parameters(), lr=cfg.lr, eps=1e-5)
@@ -582,6 +620,8 @@ def train_m3_ppo(
     clear_norm_win: deque[float] = deque(maxlen=150)
     clear_boss_win: deque[float] = deque(maxlen=100)
     clear_mini_win: deque[float] = deque(maxlen=100)
+    no_hit_clear_win: deque[float] = deque(maxlen=200)
+    clear_hurt_win: deque[float] = deque(maxlen=200)
     goto_cell_win: deque[float] = deque(maxlen=150)
     hold_win: deque[float] = deque(maxlen=150)
     std_clear_steps: deque[int] = deque(maxlen=100)
@@ -605,6 +645,18 @@ def train_m3_ppo(
     final_boss_hp = scheduled_boss_hp_fraction(1.0, cfg.boss_hp_curriculum)
     active_boss_hp = scheduled_boss_hp_fraction(0.0, cfg.boss_hp_curriculum)
 
+    def _sample_stats_offsets() -> tuple[float, float, float, float, float] | None:
+        if cfg.stats_rand_prob <= 0.0 or float(rng.random()) >= cfg.stats_rand_prob:
+            return None
+        # Realistic Basement..Depths build range offsets on top of Isaac base (1.0, 3.5, 1.0, 10.0, 260.0)
+        return (
+            float(rng.uniform(-0.15, 0.35)),   # move_speed
+            float(rng.uniform(-0.50, 2.50)),   # damage
+            float(rng.uniform(-0.15, 0.25)),   # shot_speed
+            float(rng.uniform(-2.50, 1.00)),   # tears (negative = faster firing)
+            float(rng.uniform(-30.0, 80.0)),   # range
+        )
+
     def _sample_slot_start(i: int, boss_hp_frac: float) -> dict[str, Any]:
         spec, cleared_flag = train_catalog.sample_weighted(rng, cfg.category_weights)
         cat = "cleared_obstacle" if cleared_flag else spec.category
@@ -614,16 +666,22 @@ def train_m3_ppo(
         eff_boss_hp = float(boss_hp_frac) if cat in ("boss", "miniboss") else 1.0
         slot_boss_hp[i] = eff_boss_hp
         rseed = int(rng.integers(1, 2**31 - 1))
-        return {
-            "goto": {
-                "command": spec.command,
-                "seed": rseed,
-                "cleared": cleared_flag,
-                "player_hp": 6,
-                "boss_hp_fraction": eff_boss_hp,
-            },
-            "park": True,
+        # Simulate multi-room low-HP survival pressure on a subset of normal/large rooms
+        if (not cleared_flag) and cat not in ("boss", "miniboss") and float(rng.random()) < cfg.low_hp_start_prob:
+            start_hp = int(rng.integers(2, 6))  # 1..2.5 hearts
+        else:
+            start_hp = 6
+        goto_payload: dict[str, Any] = {
+            "command": spec.command,
+            "seed": rseed,
+            "cleared": cleared_flag,
+            "player_hp": start_hp,
+            "boss_hp_fraction": eff_boss_hp,
         }
+        stats_off = _sample_stats_offsets()
+        if stats_off is not None:
+            goto_payload["stats"] = stats_off
+        return {"goto": goto_payload, "park": True}
 
     def build_goto_starts(boss_hp_frac: float, mask: np.ndarray | None = None) -> list[dict[str, Any]]:
         starts: list[dict[str, Any]] = []
@@ -806,6 +864,8 @@ def train_m3_ppo(
                                     else:
                                         clear_1x1_win.append(ok)
                             if res.goal_outcome == "success":
+                                no_hit_clear_win.append(1.0 if res.completed_hurt <= 1e-4 else 0.0)
+                                clear_hurt_win.append(float(res.completed_hurt))
                                 if res.completed_style == CombatStyle.SPEEDRUN:
                                     spd_clear_steps.append(res.completed_steps)
                                     spd_clear_hurt.append(res.completed_hurt)
@@ -892,17 +952,22 @@ def train_m3_ppo(
             r_norm = float(np.mean(clear_norm_win)) if clear_norm_win else 0.0
             r_boss = float(np.mean(clear_boss_win)) if clear_boss_win else 0.0
             r_mini = float(np.mean(clear_mini_win)) if clear_mini_win else 0.0
+            r_no_hit = float(np.mean(no_hit_clear_win)) if no_hit_clear_win else 0.0
+            mean_clear_hurt = float(np.mean(clear_hurt_win)) if clear_hurt_win else 0.0
             r_cell = float(np.mean(goto_cell_win)) if goto_cell_win else 0.0
             r_hold = float(np.mean(hold_win)) if hold_win else 0.0
             mean_hurt = float(np.mean(ep_hurts)) if ep_hurts else 0.0
+            # Multi-room survival-aligned composite score: rewards zero-hit clears and penalizes face-tanking
             composite = (
-                0.18 * r_1x1
-                + 0.17 * r_large
-                + 0.22 * r_boss
-                + 0.15 * r_mini
-                + 0.20 * r_cell
-                + 0.08 * r_hold
-                - 0.04 * mean_hurt
+                0.16 * r_1x1
+                + 0.16 * r_large
+                + 0.20 * r_boss
+                + 0.14 * r_mini
+                + 0.16 * r_no_hit
+                + 0.12 * r_cell
+                + 0.06 * r_hold
+                - 0.12 * mean_clear_hurt
+                - 0.03 * mean_hurt
             )
 
             metrics = {
@@ -920,6 +985,8 @@ def train_m3_ppo(
                 "clear_norm_rate": round(r_norm, 4),
                 "clear_boss_rate": round(r_boss, 4),
                 "clear_mini_rate": round(r_mini, 4),
+                "no_hit_clear_rate": round(r_no_hit, 4),
+                "mean_clear_hurt": round(mean_clear_hurt, 3),
                 "goto_cell_rate": round(r_cell, 4),
                 "hold_rate": round(r_hold, 4),
                 "steady_clear_steps": round(float(np.mean(std_clear_steps)), 1) if std_clear_steps else 0.0,
@@ -942,6 +1009,7 @@ def train_m3_ppo(
                     f"[m3 u={u:4d} steps={global_steps:7d}] sps={metrics['env_sps']:5.1f} "
                     f"bhp={active_boss_hp:.2f} "
                     f"c1={r_1x1*100:4.1f}% cL={r_large*100:4.1f}% boss={r_boss*100:4.1f}% mini={r_mini*100:4.1f}% "
+                    f"nh={r_no_hit*100:4.1f}% ch={mean_clear_hurt:.2f} "
                     f"cell={r_cell*100:4.1f}% hold={r_hold*100:4.1f}% "
                     f"std(len={metrics['steady_clear_steps']:4.1f},h={metrics['steady_clear_hurt']:.2f}) "
                     f"spd(len={metrics['speedrun_clear_steps']:4.1f},h={metrics['speedrun_clear_hurt']:.2f}) "
