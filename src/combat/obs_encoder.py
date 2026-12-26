@@ -282,28 +282,46 @@ def _compute_ortho_lanes(
     eff_range = (player_range + 32.0) if player_range > 10.0 else 292.0
     eff_range = float(np.clip(eff_range, 160.0, 640.0))
     cell = float(V3.CELL)
-    dirs = ((0.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0))  # U, R, D, L (matches SHOOT 1..4)
+    blocked = (inside_grid[:gh_i, :gw_i] < 0.5) | (solid_grid[:gh_i, :gw_i] > 0.5)
 
-    clear_dist = np.zeros(4, dtype=np.float32)
-    step_px = 8.0
-    n_steps = int(np.ceil(eff_range / step_px))
-    for d_idx, (ux, uy) in enumerate(dirs):
-        cd = 0.0
-        for k in range(1, n_steps + 1):
-            dist_k = min(eff_range, k * step_px)
-            rx = px + ux * dist_k
-            ry = py + uy * dist_k
-            rc = int(np.floor(rx / cell))
-            rr = int(np.floor(ry / cell))
-            if rc == pcol and rr == prow:
-                cd = dist_k
-                continue
-            if rc < 0 or rc >= gw_i or rr < 0 or rr >= gh_i:
-                break
-            if inside_grid[rr, rc] < 0.5 or solid_grid[rr, rc] > 0.5:
-                break
-            cd = dist_k
-        clear_dist[d_idx] = cd
+    # Exact O(gw + gh) grid-edge ray distances for UP(0), RIGHT(1), DOWN(2), LEFT(3)
+    clear_dist = np.empty(4, dtype=np.float32)
+
+    # UP (0): scan column pcol upward from prow - 1 down to 0
+    if prow > 0:
+        col_up = blocked[:prow, pcol]
+        hits = np.flatnonzero(col_up)
+        d_up = py - (int(hits[-1]) + 1) * cell if hits.size > 0 else py
+    else:
+        d_up = 0.0
+    clear_dist[0] = min(eff_range, max(0.0, d_up))
+
+    # RIGHT (1): scan row prow rightward from pcol + 1 to gw_i - 1
+    if pcol + 1 < gw_i:
+        row_r = blocked[prow, pcol + 1 : gw_i]
+        hits = np.flatnonzero(row_r)
+        d_r = (pcol + 1 + int(hits[0])) * cell - px if hits.size > 0 else gw_i * cell - px
+    else:
+        d_r = 0.0
+    clear_dist[1] = min(eff_range, max(0.0, d_r))
+
+    # DOWN (2): scan column pcol downward from prow + 1 to gh_i - 1
+    if prow + 1 < gh_i:
+        col_dn = blocked[prow + 1 : gh_i, pcol]
+        hits = np.flatnonzero(col_dn)
+        d_dn = (prow + 1 + int(hits[0])) * cell - py if hits.size > 0 else gh_i * cell - py
+    else:
+        d_dn = 0.0
+    clear_dist[2] = min(eff_range, max(0.0, d_dn))
+
+    # LEFT (3): scan row prow leftward from pcol - 1 down to 0
+    if pcol > 0:
+        row_l = blocked[prow, :pcol]
+        hits = np.flatnonzero(row_l)
+        d_l = px - (int(hits[-1]) + 1) * cell if hits.size > 0 else px
+    else:
+        d_l = 0.0
+    clear_dist[3] = min(eff_range, max(0.0, d_l))
 
     lane_clear_norm = np.clip(clear_dist / 300.0, 0.0, 2.0).astype(np.float32)
     lane_hit = np.zeros(4, dtype=np.float32)
@@ -314,11 +332,16 @@ def _compute_ortho_lanes(
         dy = ey - py
         half_w = np.maximum(24.0, esize + 14.0)
         reach_pad = np.maximum(esize, 12.0)
-        for d_idx, (ux, uy) in enumerate(dirs):
-            fwd = dx * ux + dy * uy
-            perp = np.abs(dx * (-uy) + dy * ux)
-            max_fwd = float(clear_dist[d_idx]) + reach_pad
-            hit_d = (fwd > 4.0) & (fwd <= max_fwd) & (perp <= half_w)
+        abs_dx = np.abs(dx)
+        abs_dy = np.abs(dy)
+        # U (dy < 0), R (dx > 0), D (dy > 0), L (dx < 0)
+        hits_all = (
+            ((-dy > 4.0) & (-dy <= float(clear_dist[0]) + reach_pad) & (abs_dx <= half_w)),
+            ((dx > 4.0) & (dx <= float(clear_dist[1]) + reach_pad) & (abs_dy <= half_w)),
+            ((dy > 4.0) & (dy <= float(clear_dist[2]) + reach_pad) & (abs_dx <= half_w)),
+            ((-dx > 4.0) & (-dx <= float(clear_dist[3]) + reach_pad) & (abs_dy <= half_w)),
+        )
+        for d_idx, hit_d in enumerate(hits_all):
             if np.any(hit_d):
                 in_ortho_lane = np.where(hit_d, 1.0, in_ortho_lane)
                 if np.any(hit_d & hostile_mask):

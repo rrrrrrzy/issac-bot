@@ -497,6 +497,7 @@ def ppo_update_m3(
     clip_fracs: list[float] = []
 
     policy.train()
+    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     for _epoch in range(cfg.ppo_epochs):
         perm = torch.randperm(total_chunks, device=device)
         for start in range(0, total_chunks, mb_size):
@@ -512,9 +513,10 @@ def ppo_update_m3(
             mb_adv = adv_chunks[idx]
             mb_adv = (mb_adv - mb_adv.mean()) / (mb_adv.std() + 1e-8)
 
-            new_logp, entropy, new_val, aux_aim_logits, aux_nav_logits = policy.evaluate_sequence_with_nav(
-                mb_obs, mb_starts, mb_h0, mb_moves, mb_shoots
-            )
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                new_logp, entropy, new_val, aux_aim_logits, aux_nav_logits = policy.evaluate_sequence_with_nav(
+                    mb_obs, mb_starts, mb_h0, mb_moves, mb_shoots
+                )
             log_ratio = new_logp - mb_old_logp
             ratio = log_ratio.exp()
 
@@ -620,12 +622,13 @@ def train_m3_ppo(
     if len(train_catalog) == 0:
         raise ValueError("train_catalog is empty")
 
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
     torch.manual_seed(cfg.seed)
     rng = np.random.default_rng(cfg.seed)
 
     device = torch.device(cfg.device if (cfg.device == "cpu" or torch.cuda.is_available()) else "cpu")
+    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     out_dir = Path(run_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "config.json").write_text(json.dumps(asdict(cfg), indent=2) + "\n", encoding="utf-8")
@@ -675,7 +678,7 @@ def train_m3_ppo(
 
     n = cfg.num_envs
     buf = M3RolloutBuffer(cfg.rollout_steps, n, cfg.hidden_dim, hidden_slots=policy.hidden_slots)
-    start_steps = global_steps
+    start_steps = 0 if resume_from is not None else global_steps
     steps_per_update = n * cfg.rollout_steps
     total_updates = max(1, (cfg.total_env_steps - global_steps + steps_per_update - 1) // steps_per_update)
 
@@ -712,8 +715,9 @@ def train_m3_ppo(
     active_styles: list[CombatStyle] = [CombatStyle.STEADY] * n
     nav_labels = np.full(n, -1, dtype=np.int64)
 
+    init_run_frac = min(1.0, (global_steps - start_steps) / max(1, cfg.total_env_steps - start_steps))
     final_boss_hp = scheduled_boss_hp_fraction(1.0, cfg.boss_hp_curriculum)
-    active_boss_hp = scheduled_boss_hp_fraction(0.0, cfg.boss_hp_curriculum)
+    active_boss_hp = scheduled_boss_hp_fraction(init_run_frac, cfg.boss_hp_curriculum)
 
     def _sample_stats_offsets() -> tuple[float, float, float, float, float] | None:
         if cfg.stats_rand_prob <= 0.0 or float(rng.random()) >= cfg.stats_rand_prob:
@@ -880,7 +884,8 @@ def train_m3_ppo(
                 hidden_before_np = hidden.detach().cpu().numpy().transpose(1, 0, 2)  # (N, hidden_slots, hidden_dim)
 
                 obs_t = _obs_to_device(obs_np, device)
-                move_t, shoot_t, logp_t, val_t, next_hidden = policy.act(obs_t, hidden, deterministic=False)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                    move_t, shoot_t, logp_t, val_t, next_hidden = policy.act(obs_t, hidden, deterministic=False)
 
                 move_np = move_t.cpu().numpy()
                 shoot_np = shoot_t.cpu().numpy()

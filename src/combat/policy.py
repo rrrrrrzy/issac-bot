@@ -481,8 +481,8 @@ class CombatPolicy(nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Sample or take greedy factored (move, shoot) actions + logp + value + next_hidden."""
         move_logits, shoot_logits, value, _aux, next_hidden = self.forward_step(obs, hidden)
-        move_dist = Categorical(logits=move_logits)
-        shoot_dist = Categorical(logits=shoot_logits)
+        move_dist = Categorical(logits=move_logits.float())
+        shoot_dist = Categorical(logits=shoot_logits.float())
         if deterministic:
             move = move_logits.argmax(dim=-1)
             shoot = shoot_logits.argmax(dim=-1)
@@ -490,7 +490,7 @@ class CombatPolicy(nn.Module):
             move = move_dist.sample()
             shoot = shoot_dist.sample()
         logp = move_dist.log_prob(move) + shoot_dist.log_prob(shoot)
-        return move, shoot, logp, value, next_hidden
+        return move, shoot, logp, value.float(), next_hidden.float()
 
     def evaluate_sequence(
         self,
@@ -532,8 +532,14 @@ class CombatPolicy(nn.Module):
         aux_nav_logits = self.aux_nav_head(a_h) if self.aux_nav_head is not None else None
         values = self.value_head(c_h).squeeze(-1)
 
-        move_dist = Categorical(logits=move_logits)
-        shoot_dist = Categorical(logits=shoot_logits)
+        move_dist = Categorical(logits=move_logits.float())
+        shoot_dist = Categorical(logits=shoot_logits.float())
         logp = move_dist.log_prob(moves) + shoot_dist.log_prob(shoots)
         entropy = move_dist.entropy() + shoot_dist.entropy()
-        return logp, entropy, values, aux_aim_logits, aux_nav_logits
+        return (
+            logp,
+            entropy,
+            values.float(),
+            aux_aim_logits.float(),
+            aux_nav_logits.float() if aux_nav_logits is not None else None,
+        )
