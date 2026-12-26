@@ -6,6 +6,7 @@ import argparse
 import json
 from pathlib import Path
 
+from combat.goals import GoalRewardConfig
 from combat.ppo_m3 import M3PPOConfig, parse_boss_hp_curriculum, train_m3_ppo
 from combat.room_catalog import RoomCatalog
 
@@ -40,6 +41,11 @@ def main() -> None:
     parser.add_argument("--w-cleared", type=float, default=0.06)
     parser.add_argument("--stats-rand-prob", type=float, default=0.35, help="Probability of randomizing base stats via AbpSetStats")
     parser.add_argument("--low-hp-start-prob", type=float, default=0.20, help="Probability of low-HP (2..5 half-hearts) start in normal rooms")
+    parser.add_argument(
+        "--unified-style",
+        action="store_true",
+        help="Train one unified balanced combat strategy across both steady/speedrun goal bits (zero micro-penalties)",
+    )
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--lr-final", type=float, default=3e-5)
     parser.add_argument("--ent-coef", type=float, default=0.015)
@@ -67,6 +73,24 @@ def main() -> None:
     print(f"[train_m3] Loaded train catalog: {train_catalog.summary()}", flush=True)
 
     init_from = args.init_from if (args.init_from and args.init_from.lower() != "none" and not args.resume) else None
+    goal_cfg = (
+        GoalRewardConfig(
+            base_extra_hurt_penalty=0.25,
+            steady_extra_hurt_penalty=0.0,
+            speedrun_clear_step_penalty=0.010,
+            steady_clear_step_penalty=0.010,
+            speedrun_boss_step_penalty=0.005,
+            speedrun_damage_bonus_scale=1.60,
+            steady_damage_bonus_scale=1.60,
+            speedrun_fast_clear_bonus=0.50,
+            speedrun_fast_ref_steps=110,
+            speedrun_no_hit_clear_bonus=0.90,
+            steady_no_hit_clear_bonus=0.90,
+            steady_low_hit_clear_bonus=0.35,
+        )
+        if args.unified_style
+        else GoalRewardConfig()
+    )
     cfg = M3PPOConfig(
         num_envs=args.num_envs,
         rollout_steps=args.rollout_steps,
@@ -104,6 +128,7 @@ def main() -> None:
         n_entity_layers=args.n_entity_layers,
         n_attn_heads=args.n_attn_heads,
         n_queries=args.n_queries,
+        goal_cfg=goal_cfg,
         port=args.port,
         seed=args.seed,
         device=args.device,
