@@ -15,7 +15,7 @@ from typing import Mapping, Tuple
 
 import numpy as np
 
-from isaac_bridge import schema_v3 as V3
+from arbiter._schema_v3 import V3
 
 from arbiter.obs import RoomSnapshot, cell_center
 from arbiter.protocol import CombatStyle, GoalIntent, GoalKind

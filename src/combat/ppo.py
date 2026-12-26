@@ -16,6 +16,7 @@ from isaac_bridge.batch_gym import IsaacBatch
 from isaac_bridge.schema_v3 import action_code
 
 from .anchors import AnchorPool, RoomAnchor
+from .checkpoint import load_policy_checkpoint
 from .obs_encoder import (
     CANVAS_CHANNELS,
     CANVAS_H,
@@ -317,15 +318,6 @@ def save_checkpoint(
     )
     tmp.replace(p)
     return p
-
-
-def load_policy_checkpoint(path: str | Path, device: str | torch.device = "cpu") -> tuple[CombatPolicy, dict[str, Any]]:
-    ckpt = torch.load(Path(path), map_location=device, weights_only=False)
-    p_cfg = PolicyConfig.from_dict(ckpt["policy_config"])
-    policy = CombatPolicy(p_cfg).to(device)
-    policy.load_state_dict(ckpt["policy_state_dict"])
-    policy.eval()
-    return policy, ckpt
 
 
 def _obs_to_device(obs_np: Mapping[str, np.ndarray], device: torch.device) -> dict[str, torch.Tensor]:

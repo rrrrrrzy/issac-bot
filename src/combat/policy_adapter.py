@@ -9,9 +9,9 @@ import torch
 from arbiter.obs import RoomSnapshot
 from arbiter.protocol import CombatAction, CombatStyle, GoalIntent
 
+from .checkpoint import load_policy_checkpoint
 from .obs_encoder import encode_obs
 from .policy import CombatPolicy
-from .ppo import load_policy_checkpoint
 
 
 class RLCombatPolicy:

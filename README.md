@@ -18,6 +18,12 @@
   - **M3 目标条件化**：`src/combat/goals.py`、`src/combat/room_catalog.py`、`src/combat/ppo_m3.py`、`src/combat/eval_m3.py` 实现全房 `16×28` 视野 `canvas_cnn`、完整敌人分型与前摇编码（`type / variant / kind / anim_id / champion / height / fall / sprite_frame / flip_x`）、1,022 真实 AB+ 房型目录（普通 1×1、2×1/1×2/2×2 大房、全部 13 种 Basement Boss 与 7 大罪/Super/Krampus Miniboss）+ `GotoRoomSlot` 自愈在线加载、`clear / goto_cell / hold` 目标引擎与 BFS 测地势能 shaping、无截断按 slot 轮换、单调 `boss_hp` 进度 shaping、以及 `steady` 稳健 / `speedrun` 速通单模型双风格条件化与 Boss HP 课程训练；最终定版（`runs/m3_ppo_v4/best.pt`，500 万步专项强化，~1,050 env_sps）在 205 个未见真实房型上（裸装 3 心禁炸弹）：普通 1×1 达 **79.2%（`speedrun` 无伤 62.5%、0% 死亡、52.1 步，较 `steady` 67.6 步提速 23%）**、2×1/1×2/2×2 大房达 **58.3%（0% 死亡、无伤 37.5%）**、满血 Miniboss 达 **56.2%（无伤 37.5%）**、满血 Boss 达 **55.6%（`speedrun`，22.2% 零伤击杀）/ 50.0%（`steady`）**，`hold` 达 **91.7%（zone 94.7%）**、中途改 goal 转向到达率 **95.8%**、`goto_cell` 达 **79.2%（战斗）/ 83.3%（空大房）**，反事实测试验证相同条件下切换敌人变体可直接改变贪心动作（`BoomFly vs RedBoomFly` `move_tv=47.1%`、`Monstro_ground vs Monstro_air` `move_tv=21.2%`），并 153 步跑通 M1 `Arbiter` 真机多房闭环与跨进程 ABPS 回放校验（`bash scripts/run_m3.sh`）
 - 下一步：**M4 干预系统**（掩码动态切换、超时升级链路、远程/人类硬抢占接口、完整干预事件回放 Demo）或直接推进 **M5 LLM 宏观层接入**。
 
+## 本地游玩（macOS 原生 Afterbirth+）
+
+支持在本地 macOS 上直接加载训练好的 M2 / M3 模型（`.pt`）游玩 Steam 原生 Afterbirth+，通过 Lua 桥接 Mod（`mods/issac_bot_local`）+ 独立 Python 推理桥（`src/local_play/`、`scripts/play_local.py`）运行，不依赖 Linux 版 AIsaac，且**绝不修改 Steam 配置与云存档**（内置只读云存档安全自检、游戏内 `F6` 切换全自动/仅战斗/手动、`F7` 切换 `steady`/`speedrun`、`F8` 一键紧急接管）。
+
+完整安装与云存档零污染操作步骤见 [docs/local-play-macos.md](docs/local-play-macos.md)。
+
 ## 已定决策
 
 | 项 | 决定 |

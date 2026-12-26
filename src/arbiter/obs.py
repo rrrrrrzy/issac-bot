@@ -12,8 +12,12 @@ from typing import Any, Mapping, Tuple
 
 import numpy as np
 
-from isaac_bridge import schema_v3 as V3
-from isaac_bridge.isaac_gym import decode as _decode_gym_obs
+from ._schema_v3 import V3
+
+try:
+    from isaac_bridge.isaac_gym import decode as _decode_gym_obs  # type: ignore[import-not-found]
+except ImportError:
+    _decode_gym_obs = None
 
 
 class RoomType(IntEnum):
@@ -427,4 +431,9 @@ def decode_obs(obs: Mapping[str, Any]) -> RoomSnapshot:
     length = int(obs.get("length", 0))
     if length <= 0:
         return dead_snapshot()
+    if _decode_gym_obs is None:
+        raise ImportError(
+            "Packed Gymnasium visible-v3 bytes require `isaac_bridge` (Linux AIsaac SDK). "
+            "Pass an unpacked visible-v3 dict with keys 'P', 'canvas', 'minimap', 'E' instead."
+        )
     return decode_v3_dict(_decode_gym_obs(obs))

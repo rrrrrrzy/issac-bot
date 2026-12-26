@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Literal, Mapping, Tuple, Union
 
-from isaac_bridge.schema_v3 import CANVAS_H, CANVAS_W, HEAD_SIZES, action_code, action_of_code
+from ._schema_v3 import CANVAS_H, CANVAS_W, HEAD_SIZES, action_code, action_of_code
 
 
 class ArbiterMode(str, Enum):

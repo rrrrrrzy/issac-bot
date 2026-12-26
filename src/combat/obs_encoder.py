@@ -14,8 +14,12 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from isaac_bridge import schema_v3 as V3
-from isaac_bridge.isaac_gym import decode as decode_gym_obs
+from arbiter._schema_v3 import V3
+
+try:
+    from isaac_bridge.isaac_gym import decode as decode_gym_obs  # type: ignore[import-not-found]
+except ImportError:
+    decode_gym_obs = None
 
 from arbiter.obs import cell_center, cell_of_pos
 from arbiter.protocol import CombatStyle, GoalIntent, GoalKind
@@ -431,6 +435,11 @@ def encode_obs(
     length = int(obs.get("length", 0))
     if length <= 0:
         return empty_encoded_obs(prev_move=prev_move, prev_shoot=prev_shoot, goal=goal, style=style)
+    if decode_gym_obs is None:
+        raise ImportError(
+            "Packed Gymnasium visible-v3 bytes require `isaac_bridge` (Linux AIsaac SDK). "
+            "Pass an unpacked visible-v3 dict with keys 'P', 'canvas', 'E' instead."
+        )
     return encode_v3_dict(decode_gym_obs(obs), prev_move=prev_move, prev_shoot=prev_shoot, goal=goal, style=style)
 
 

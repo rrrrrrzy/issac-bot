@@ -6,11 +6,7 @@ import json
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-import gymnasium as gym
 import numpy as np
-
-from isaac_bridge.disk_state import Tape
-from isaac_bridge.isaac_gym import ENV_ID
 
 from .obs import RoomSnapshot
 from .protocol import ArbiterEvent
@@ -134,12 +130,13 @@ class EventLog:
 def save_episode_bundle(
     bundle_dir: str | Path,
     *,
-    env: gym.Env,
+    env: Any,
     log: EventLog,
     game_seed: int,
     metadata: Mapping[str, Any] | None = None,
 ) -> dict[str, Path]:
     """Persist ABPS tape + Arbiter JSONL event log + metadata into one replay bundle."""
+    from isaac_bridge.disk_state import Tape  # type: ignore[import-not-found]
     out_dir = Path(bundle_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     tape_path = out_dir / "episode.abps"
@@ -177,6 +174,9 @@ def verify_episode_bundle(
     2. Re-stepping the recorded Arbiter EventLog action sequence from game_seed
        reaches a byte-identical visible-v3 observation and frame count.
     """
+    import gymnasium as gym
+    from isaac_bridge.disk_state import Tape  # type: ignore[import-not-found]
+    from isaac_bridge.isaac_gym import ENV_ID  # type: ignore[import-not-found]
     bdir = Path(bundle_dir)
     tape_path = bdir / "episode.abps"
     events_path = bdir / "events.jsonl"

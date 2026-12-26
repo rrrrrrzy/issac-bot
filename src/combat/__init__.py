@@ -1,5 +1,5 @@
 """M2/M3 combat RL package: full-room visible-v3 encoding, goal-conditioned factored PPO, real room catalog, and eval."""
-from .anchors import AnchorPool, RoomAnchor, build_anchor_pool, build_cleared_anchor_pool, classify_tier
+from .checkpoint import load_policy_checkpoint
 from .goals import (
     GoalEpisodeTracker,
     GoalRewardConfig,
@@ -32,9 +32,14 @@ from .obs_encoder import (
 )
 from .policy import CombatPolicy, MOVE_CLASSES, PolicyConfig, SHOOT_CLASSES
 from .policy_adapter import RLCombatPolicy
-from .ppo import PPOConfig, RolloutBuffer, load_policy_checkpoint, ppo_update, save_checkpoint, train_ppo
-from .ppo_m3 import M3PPOConfig, M3RolloutBuffer, load_warmstart_weights, ppo_update_m3, train_m3_ppo
-from .room_catalog import GotoRoomSlot, RoomCatalog, RoomSpec, build_real_room_catalog, probe_miniboss_rooms
+
+try:
+    from .anchors import AnchorPool, RoomAnchor, build_anchor_pool, build_cleared_anchor_pool, classify_tier
+    from .ppo import PPOConfig, RolloutBuffer, ppo_update, save_checkpoint, train_ppo
+    from .ppo_m3 import M3PPOConfig, M3RolloutBuffer, load_warmstart_weights, ppo_update_m3, train_m3_ppo
+    from .room_catalog import GotoRoomSlot, RoomCatalog, RoomSpec, build_real_room_catalog, probe_miniboss_rooms
+except ImportError:  # Optional Linux AIsaac training modules when running standalone locally
+    pass
 
 __all__ = [
     "AnchorPool",

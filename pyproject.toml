@@ -12,6 +12,14 @@ dependencies = [
     "numpy>=1.26",
 ]
 
+[project.optional-dependencies]
+local = [
+    "torch>=2.1",
+]
+dev = [
+    "pytest>=8.0",
+]
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

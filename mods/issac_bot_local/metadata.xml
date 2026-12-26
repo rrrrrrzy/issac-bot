@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<metadata>
+    <name>issac_bot_local</name>
+    <directory>issac_bot_local</directory>
+    <id></id>
+    <description>Local Python RL inference bridge for issac-bot (macOS Afterbirth+). Strictly read-only to saves; communicates only via /tmp/issac_bot_bridge. Requires --luadebug.</description>
+    <version>1.0</version>
+    <visibility>Private</visibility>
+</metadata>

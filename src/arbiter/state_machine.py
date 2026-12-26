@@ -5,8 +5,6 @@ from dataclasses import dataclass, field
 import math
 from typing import Callable, Mapping, Any
 
-from isaac_bridge import schema_v3 as V3
-
 from .obs import RoomSnapshot, cell_center
 from .protocol import (
     ActionMask,
